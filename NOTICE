@@ -1,0 +1,22 @@
+MIX 2S / Polaris
+
+The source selection is based on Luoxueowo/hakios-xnu-kernel, revision
+07d583c71859fe07caa384254e8105dc495b8998, with local Polaris adaptations.
+The paths in LICENSE are relative to the original HakiOS source tree.
+Here the kernel sources are under src/xnu, src/drivers and src/devices.
+Preserve the license headers of individual files. The XNU base is
+apple-oss-distributions/xnu, tag xnu-8796.121.2 (see LICENSE.APSL).
+
+The HakiOS loader and user-space code use the MIT terms in LICENSE.
+The HakiOS Metal core and the Mesa acknowledgements are covered in
+src/hakios-metal/LICENSE and src/hakios-metal/NOTICE.
+
+The CAVLC tables in src/cam/camera_h264_tables.h are derived from Cisco
+OpenH264. The original Cisco copyright and BSD terms appear in that file.
+The camera and input sources credit the referenced hardware descriptions
+and register tables in their respective files. The display implementation
+draws on youzjuzi/dipper-xnu at 5fcd75220a6bec12f55e2c8284f4d0854c73c24c.
+
+The package manifest identifies external files by name, size and digest.
+Those entries do not convey any rights to Apple system images, vendor
+firmware or the external tools listed in the manifest.

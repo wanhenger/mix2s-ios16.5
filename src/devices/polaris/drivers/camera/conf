@@ -1,0 +1,9 @@
+driver POLARIS_CAMERA
+	file    bsd/dev/hakios.camera.polaris.c
+	default n
+	help    MIX 2S camera discovery (cam_polaris=1) and power/ID check (cam_polaris=2)
+
+driver POLARIS_TORCH
+	file    bsd/dev/hakios.torch.polaris.c
+	default n
+	help    MIX 2S PMI8998 flash-v2, two LEDs and Darwin torch/flash devices

@@ -1,0 +1,113 @@
+{
+  "format": 1,
+  "release": "HakiOS-MIX2S-20261224-Full",
+  "device": "polaris",
+  "version": "Settings-20261224",
+  "kernel_version": "set24d",
+  "block_size": 4096,
+  "data_offset": 16106127360,
+  "default_gib": null,
+  "min_android_gib": 0,
+  "images": [
+    {
+      "name": "system",
+      "file": "images/system.apfs",
+      "offset": 0,
+      "slot_bytes": 10737418240,
+      "bytes": 3832901632,
+      "sha256": "a25dd1594b5ab01d990898995e3d121d55243593c71a57038b6843532138a35f"
+    },
+    {
+      "name": "os",
+      "file": "images/os.apfs",
+      "offset": 10737418240,
+      "slot_bytes": 4294967296,
+      "bytes": 2726297600,
+      "sha256": "2279bf443856fcb6a3f00b1fa06a32ba02a66fdf6ab6b12019462c7498aafdd3"
+    },
+    {
+      "name": "app",
+      "file": "images/app.apfs",
+      "offset": 15032385536,
+      "slot_bytes": 1073741824,
+      "bytes": 10485760,
+      "sha256": "6b9d1f09e9b181cd4524df4cebe33be33000cb14bfd06ab4deb50590507a04e5"
+    },
+    {
+      "name": "offline-tools",
+      "file": "images/offline-tools.bin",
+      "offset": 8589934592,
+      "slot_bytes": 2147483648,
+      "bytes": 55066624,
+      "sha256": "642ce58825c6d4ca5a028d7e28e4424e087691cd0413ce80575a59e17189afb6"
+    }
+  ],
+  "data_images": [],
+  "boot": {
+    "file": "images/boot-template.img",
+    "bytes": 48300032,
+    "sha256": "04d5f45a17832a6a50b970684559d51ad7db8c18dea13c14887e3f32663d11a5",
+    "ramdisk_sha256": "188ef01f9c8533784ea02ce155f1848332a05a6f544baec9bb9c94f8e6c2c463",
+    "mac_offset_in_ramdisk": 1826816,
+    "mac_marker": "XX:XX:XX:XX:XX:XX",
+    "kernel_sha256": "646f31c16bad9efb87c0a806744c3ce9d2275bc1f0c2d6467a736ee847ef1096",
+    "loader_sha256": "f5c65d29112ce9077db0555baa08ef1a6df1f2e2b28fe85342de61f4fa1081ce",
+    "rtc_personalization_required": true,
+    "sensor_personalization_required": true
+  },
+  "recovery": {
+    "file": "recovery/recovery.img",
+    "bytes": 57692160,
+    "sha256": "47e90c2917ce3ef5715131e8beca074ba30b7dad16a9a3c31d6285318da28840"
+  },
+  "diagnostics_enabled": false,
+  "per_device_mac_required": true,
+  "user_data_included": false,
+  "per_device_rtc_required": true,
+  "device_serial_binding": false,
+  "zero_copy_enabled": true,
+  "allocation": "all-os-data",
+  "fresh_install_erases_all_os_data": true,
+  "existing_full_space_update_preserves_data": true,
+  "dynamic_capacity_reporting": true,
+  "formatter": {
+    "file": "tools/mkfs.hfsplus-arm64",
+    "bytes": 1012728,
+    "sha256": "68669f39015c8b752a1247d62b4c08f805c827e6beb82a797d4a6b662be97725"
+  },
+  "per_device_sensor_registry_required": true,
+  "offline_tools_included": true,
+  "release_channel": "full-installer",
+  "usb_control_version": 1,
+  "usb_reboot_targets": [
+    "system",
+    "bootloader",
+    "recovery"
+  ],
+  "feature_profile": [
+    "1080x2160-3x",
+    "native-auto-brightness-switch",
+    "model-name-MIX2-S",
+    "model-number-By_zkken",
+    "native-sensors",
+    "screen-idle",
+    "icon-drag",
+    "application-metal-appv411",
+    "typec-host-current-v5",
+    "offline-tools",
+    "usb-control-v1",
+    "native-files"
+  ],
+  "camera_profile_version": "current-runtime",
+  "settings": {
+    "model_name": "MIX2 S",
+    "model_number": "By_zkken",
+    "automatic_brightness_switch": true
+  },
+  "wallpapers": {
+    "builtin_library_included": true,
+    "current_wallpaper_as_default": true,
+    "default_wallpaper_identifier": 7400,
+    "current_legacy_identifier": 400
+  }
+}

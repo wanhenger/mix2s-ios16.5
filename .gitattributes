@@ -1,0 +1,4 @@
+# Preserve exact release bytes, including Windows command files and checksums.
+* -text
+/payloads/*.efi binary
+/userland/** binary
