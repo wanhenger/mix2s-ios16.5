@@ -106,6 +106,46 @@ static struct {
 static unsigned syn_bad;                        /* consecutive bad transfers */
 static uint32_t syn_bad_reads;                  /* transfers that failed, for the report at the end */
 static uint32_t syn_frames, syn_reports;
+/* This driver is the sole bus owner. Only running report reads reuse a page:
+ * probing/reset retain the original explicit selections. Never cache data. */
+static bool syn_page_cache_on, syn_page_valid;
+static uint8_t syn_page;
+static uint32_t syn_page_hits, syn_page_selects;
+
+/*
+ * The display worker says when the panel is dark (hakios_touch_display_set in
+ * hakios.input.c). While it is dark the input queue already discards new
+ * contacts, so polling the controller only keeps the bit-banged bus busy and
+ * wakes the SoC: on this phone the big cluster stayed 21-25% busy with the
+ * screen off. Sleep with the bus idle until the display is lit, then select
+ * the RMI page afresh on the next report.
+ */
+static volatile bool syn_display_on = true;
+static uint32_t syn_display_wake;
+
+void
+hakios_synaptics_display_set(unsigned power)
+{
+	bool on = power != 0;
+	bool was = __atomic_exchange_n(&syn_display_on, on, __ATOMIC_ACQ_REL);
+
+	if (!was && on) {
+		thread_wakeup((event_t)&syn_display_wake);
+	}
+}
+
+static void
+syn_wait_display(void)
+{
+	while (!__atomic_load_n(&syn_display_on, __ATOMIC_ACQUIRE)) {
+		assert_wait((event_t)&syn_display_wake, THREAD_UNINT);
+		if (!__atomic_load_n(&syn_display_on, __ATOMIC_ACQUIRE)) {
+			thread_block(THREAD_CONTINUE_NULL);
+		} else {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		}
+	}
+}
 
 static uint32_t
 syn_gpio_read(vm_offset_t base, uint32_t off)
@@ -280,22 +320,27 @@ syn_read(uint16_t reg, uint8_t *buf, unsigned len)
 	if (len == 0 || len > SYNAPTICS_MAX_READ) {
 		goto out;
 	}
-	if (!syn_start(false)) {
-		goto out;
+	if (!syn_page_cache_on || !syn_page_valid || syn_page != (uint8_t)(reg >> 8)) {
+		if (!syn_start(false)) {
+			goto out;
+		}
+		syn_read_stage = 2;
+		if (!syn_write(SYNAPTICS_I2C_ADDR << 1)) {
+			goto out;
+		}
+		syn_read_stage = 3;
+		if (!syn_write(0xff)) {
+			goto out;
+		}
+		syn_read_stage = 4;
+		if (!syn_write((uint8_t)(reg >> 8))) {
+			goto out;
+		}
+		syn_stop();
+		if (syn_page_cache_on) syn_page_selects++;
+	} else {
+		syn_page_hits++;
 	}
-	syn_read_stage = 2;
-	if (!syn_write(SYNAPTICS_I2C_ADDR << 1)) {
-		goto out;
-	}
-	syn_read_stage = 3;
-	if (!syn_write(0xff)) {
-		goto out;
-	}
-	syn_read_stage = 4;
-	if (!syn_write((uint8_t)(reg >> 8))) {
-		goto out;
-	}
-	syn_stop();
 	syn_read_stage = 5;
 	if (!syn_start(false)) {
 		goto out;
@@ -327,11 +372,16 @@ out:
 	syn_stop();
 	syn_read_stage = ok ? 30 : syn_read_stage;
 	if (!syn_idle()) {
+		syn_page_valid = false;
 		syn_read_stage = 31;
 		return false;
 	}
 	if (!ok) {
+		syn_page_valid = false;
 		syn_bad_reads++;
+	} else if (syn_page_cache_on) {
+		syn_page = (uint8_t)(reg >> 8);
+		syn_page_valid = true; // commit cache only after the entire read and idle check succeeded
 	}
 	return ok;
 }
@@ -364,6 +414,7 @@ syn_release(void)
 static void
 syn_restore(void)
 {
+	syn_page_cache_on = syn_page_valid = false;
 	if (!syn_gpio_ready) {
 		return;
 	}
@@ -384,6 +435,7 @@ syn_restore(void)
 static bool
 syn_reset_release(void)
 {
+	syn_page_cache_on = syn_page_valid = false;
 	uint32_t cfg = syn_gpio_read(syn_reset_gpio, 0);
 	uint32_t io = syn_gpio_read(syn_reset_gpio, SYNAPTICS_GPIO_IO);
 
@@ -462,6 +514,7 @@ syn_probe(void)
 	uint8_t query[16];
 	unsigned slots = 1;
 
+	syn_page_cache_on = syn_page_valid = false; // re-probe never trusts prior bus state
 	syn_release();
 	if (!syn_idle()) {
 		hakios_tl("synaptics: the bus is stuck (SDA %u, SCL %u)\n", syn_high(SYNAPTICS_SDA), syn_high(SYNAPTICS_SCL));
@@ -506,6 +559,9 @@ syn_probe(void)
 	syn_slots = slots;
 	hakios_tl("synaptics: F01 status 0x%02x, interrupt 0x%02x, control 0x%02x; F12 data 0x%02x\n",
 	    syn_f01_status, syn_f01_irq, syn_f01_ctrl, syn_f12_data);
+	syn_page_valid = false;
+	syn_page_cache_on = true;
+	hakios_tl("synaptics: page-cache enabled after probe, report contents always read fresh\n");
 	return true;
 }
 
@@ -556,6 +612,7 @@ syn_report(void)
 		}
 	}
 	if (!valid) {
+		syn_page_valid = false; // malformed data also forces a fresh selection next time
 		if (++syn_bad < SYNAPTICS_BAD_FRAMES) {
 			return;
 		}
@@ -628,8 +685,17 @@ syn_thread(void *arg __unused, wait_result_t result __unused)
 		 * this does the same and only stops when the controller itself stops answering.
 		 */
 		for (;;) {
+			if (!__atomic_load_n(&syn_display_on, __ATOMIC_ACQUIRE)) {
+				syn_page_valid = false;
+				syn_wait_display();
+				hakios_tl("synaptics: display lit again; polling resumed\n");
+			}
 			syn_frames++;
 			syn_report();
+			if (syn_frames % 256 == 0) {
+				hakios_tl("synaptics: page-cache hits %u selections %u, reports %u bad-reads %u, poll %u us\n",
+				    syn_page_hits, syn_page_selects, syn_reports, syn_bad_reads, syn_poll_us);
+			}
 			if (syn_bad >= SYNAPTICS_BAD_FRAMES) {
 				hakios_tl("synaptics: the controller stopped answering after %u reports\n", syn_reports);
 				break;

@@ -1016,6 +1016,8 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
         {0x4c413038u, 2},   // 'LA08'
         {0x4c303038u, 1},   // 'L008'
         {0x4c303068u, 2},   // 'L00h': one half
+        {0x31433068u, 2},   // '1C0h': Core Image single-channel half
+        {0x32433038u, 2},   // '2C08': Core Image two-channel byte
         {0x4c303066u, 4},   // 'L00f': one float
         {0x32433068u, 4},   // '2C0h': two halves
         {0x32433066u, 8},   // '2C0f': two floats

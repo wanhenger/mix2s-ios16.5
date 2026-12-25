@@ -8,6 +8,9 @@ static uint64_t polaris_power_timeout;
 static unsigned polaris_power_request, polaris_power_applied;
 static unsigned polaris_power_failures;
 static uint8_t polaris_power_saved;
+static uint64_t polaris_display_retry;
+static unsigned polaris_retry_request;
+extern bool hakios_polaris_display_power(unsigned on) __attribute__((weak_import));
 
 static bool
 polaris_power_owner(void)
@@ -29,9 +32,8 @@ polaris_backlight_init(void)
     }
     nanoseconds_to_absolutetime(2000ULL * NSEC_PER_USEC, &polaris_power_timeout);
     polaris_power_saved = enabled;
-    polaris_power_applied = (enabled & 0x80) ? 1 : 2;
     polaris_power_window = ml_io_map(0x0c600000UL + 0x10000UL * polaris_power_channel, 0x1000);
-    if (polaris_power_window) hakios_touch_display_set(polaris_power_applied == 1);
+    if (polaris_power_window) hakios_touch_display_set((enabled & 0x80) != 0);
     button_log("polaris-backlight: channel=%u ready=%u enable=%02x\n",
         polaris_power_channel, polaris_power_window != 0, enabled);
 }
@@ -57,9 +59,15 @@ hakios_polaris_backlight_set(unsigned power)
 {
     if (power > 1) return;
     unsigned old = __atomic_load_n(&polaris_power_request, __ATOMIC_ACQUIRE);
+    unsigned request;
     do {
         if (old & 0x80000000u) return;
-    } while (!__atomic_compare_exchange_n(&polaris_power_request, &old, power ? 1 : 2,
+        /* The low bits encode on/off. Preserve transitions even when the
+         * synchronous DPU wake and a new blank both occur between polls. */
+        unsigned desired = power ? 1 : 2;
+        if ((old & 3u) == desired) return;
+        request = ((old + 4u) & 0x7ffffffcu) | desired;
+    } while (!__atomic_compare_exchange_n(&polaris_power_request, &old, request,
         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     button_log("polaris-backlight: display power request=%u\n", power);
 }
@@ -67,9 +75,22 @@ hakios_polaris_backlight_set(unsigned power)
 static void
 polaris_backlight_poll(void)
 {
-    unsigned desired = __atomic_load_n(&polaris_power_request, __ATOMIC_ACQUIRE);
-    if (!polaris_power_window || !desired || (desired & 0x80000000u) ||
-        desired == polaris_power_applied) return;
+    unsigned request = __atomic_load_n(&polaris_power_request, __ATOMIC_ACQUIRE);
+    if (!polaris_power_window || !request || (request & 0x80000000u) ||
+        request == polaris_power_applied) return;
+    unsigned desired = request & 3u;
+    if (request == polaris_retry_request && mach_absolute_time() < polaris_display_retry)
+        return;
+    if (desired == 1 && hakios_polaris_display_power &&
+        !hakios_polaris_display_power(1)) {
+        /* Keep the light off and retry; resuming the panel is the long step. */
+        polaris_retry_request = request;
+        clock_interval_to_deadline(200, NSEC_PER_MSEC, &polaris_display_retry);
+        if (polaris_power_failures++ < 12)
+            button_log("polaris-backlight: display pipeline not ready; retry in 200 ms\n");
+        return;
+    }
+    if (__atomic_load_n(&polaris_power_request, __ATOMIC_ACQUIRE) != request) return;
     if (desired == 2) hakios_touch_display_set(0);
     uint8_t old, back;
     if (polaris_power_owner() && spmi_read(polaris_power_channel, 0x46, &old, 1)) {
@@ -80,7 +101,18 @@ polaris_backlight_poll(void)
         hakios_spmi_unlock();
         if (ok && spmi_read(polaris_power_channel, 0x46, &back, 1) && back == value) {
             polaris_power_saved = back;
-            polaris_power_applied = desired;
+            if (__atomic_load_n(&polaris_power_request, __ATOMIC_ACQUIRE) != request) return;
+            if (desired == 2 && hakios_polaris_display_power && !hakios_polaris_display_power(0)) {
+                /* WLED is already dark. Retry the DPU separately from the
+                 * button polling cadence, without delaying a new wake. */
+                polaris_retry_request = request;
+                clock_interval_to_deadline(500, NSEC_PER_MSEC, &polaris_display_retry);
+                if (polaris_power_failures++ < 12)
+                    button_log("polaris-backlight: display pipeline power-off failed; retry in 500 ms\n");
+                return;
+            }
+            polaris_power_applied = request;
+            polaris_retry_request = 0;
             if (desired == 1) hakios_touch_display_set(1);
             button_log("polaris-backlight: %s enable=%02x readback=ok\n",
                 desired == 1 ? "ON" : "OFF", back);

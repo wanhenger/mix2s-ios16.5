@@ -17,12 +17,17 @@ The camera and input sources credit the referenced hardware descriptions
 and register tables in their respective files. The display implementation
 draws on youzjuzi/dipper-xnu at 5fcd75220a6bec12f55e2c8284f4d0854c73c24c.
 
-The net004 selection under src/devices/polaris/network keeps kernel driver
+The net004 and wsp02 sources under src/devices/polaris/network keep kernel driver
 overlays in drivers/ and user-space sources in userland/. File-specific
 SPDX notices are preserved. The modem sources reference libqmi 1.36.0
 message definitions and Linux v6.6 IPA/GSI register layouts. The ath10k
 integration uses a separately supplied wireless source tree. This selection
 does not include that tree, the modem firmware, or device calibration data.
+
+The Polaris source updates through trc02 include a scheduler patch for
+xnu-8796.121.2 and a user-space integration patch for the HakiOS revision
+above. The sharing and wallpaper scripts use service definitions from a
+separately supplied system. The prebuilt components remain at set24d.
 
 The package manifest identifies external files by name, size and digest.
 Those entries do not convey any rights to Apple system images, vendor

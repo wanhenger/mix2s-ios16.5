@@ -12,13 +12,11 @@
  * Register layout: Linux drivers/cpufreq/qcom-cpufreq-hw.c ("epss" variant).
  */
 #include <kern/clock.h>
-#include <kern/locks.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <os/atomic_private.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
-#include <mach/thread_act.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
@@ -311,7 +309,7 @@ load_start(void)
  * left, with what is needed to vote for bandwidth on them -- only read. (membench=2 says the cores
  * together get no more from memory than one alone: 12 GB/s; nobody here votes for more.)
  */
-#define CMD_DB_PHYS             (pe_arm_get_soc_base_phys() == 0x00100000UL ? 0x85fe0000UL : 0x80860000UL)
+#define CMD_DB_PHYS             0x80860000UL
 #define CMD_DB_SIZE             0x20000UL
 #define CMD_DB_BCM              5               /* the kind of resource in a slave's id: bus clock managers */
 
@@ -337,42 +335,6 @@ struct cmd_db_bcm {                             /* a BCM's auxiliary data (Linux
 	uint8_t vcd, reserved;
 };
 
-/* Firmware offsets are relative to data[], not to the mapping. Validate the
- * complete entry array before following it, including alignment and extent. */
-static const struct cmd_db_entry *
-cmd_db_entries(const struct cmd_db_header *db, size_t bytes, const struct cmd_db_slave *slave)
-{
-	if (bytes < sizeof(*db) || slave->id != CMD_DB_BCM || slave->count == 0 || slave->count > 512 ||
-	    (slave->header_offset & 3) != 0 || slave->header_offset > bytes - sizeof(*db) ||
-	    slave->count > (bytes - sizeof(*db) - slave->header_offset) / sizeof(struct cmd_db_entry)) {
-		return NULL;
-	}
-	return (const struct cmd_db_entry *)(db->data + slave->header_offset);
-}
-
-static uint32_t
-cmd_db_lookup(const struct cmd_db_header *db, size_t bytes, const char *name)
-{
-	char id[8] = { 0 };
-	size_t length;
-	if (db == NULL || name == NULL || bytes < sizeof(*db) ||
-	    db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
-		return 0;
-	}
-	length = strnlen(name, sizeof(id) + 1);
-	if (length == 0 || length > sizeof(id)) return 0;
-	memcpy(id, name, length);
-	for (unsigned s = 0; s < 8; s++) {
-		const struct cmd_db_slave *slave = &db->slave[s];
-		const struct cmd_db_entry *entry = cmd_db_entries(db, bytes, slave);
-		if (entry == NULL) continue;
-		for (unsigned i = 0; i < slave->count; i++) {
-			if (memcmp(entry[i].id, id, sizeof(id)) == 0) return entry[i].address;
-		}
-	}
-	return 0;
-}
-
 /* (the same condition as the cores' clocks: the addresses are this phone's) */
 static bool
 cpufreq_wanted(void)
@@ -387,7 +349,6 @@ ddr_look(void)
 {
 	/* (memory, not registers: mapped so that reads of any size and alignment are allowed) */
 	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
-	tell("ddr: command database at %#lx, version %u\n", (unsigned long)CMD_DB_PHYS, db->version);
 
 	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
 		tell("ddr: no command database\n");
@@ -395,9 +356,9 @@ ddr_look(void)
 	}
 	for (unsigned s = 0; s < 8; s++) {
 		const struct cmd_db_slave *slave = &db->slave[s];
-		const struct cmd_db_entry *entry = cmd_db_entries(db, CMD_DB_SIZE, slave);
+		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
 
-		if (entry == NULL) {
+		if (slave->id != CMD_DB_BCM || slave->header_offset >= CMD_DB_SIZE - 0x1000 || slave->count > 512) {
 			continue;
 		}
 		for (unsigned i = 0; i < slave->count; i++) {
@@ -422,7 +383,7 @@ ddr_look(void)
  * each (sc7280's qcom,tcs-config): every command with an address, and which of them go to the BCMs
  * above -- the bandwidth it asked for, and that is in force whenever the processors are awake.
  */
-#define RSC_PHYS                (pe_arm_get_soc_base_phys() == 0x00100000UL ? 0x179e0000UL : 0x18220000UL)
+#define RSC_PHYS                0x18220000UL
 #define RSC_SIZE                0x10000UL
 #define RSC_TCS(n, reg)         (0xd00 + 0x2a0 * (n) + (reg))
 #define RSC_TCS_COUNT           9
@@ -432,9 +393,6 @@ static void
 ddr_slots(void)
 {
 	vm_offset_t rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
-	tell("ddr: RPMh DRV at %#lx, version %#x, configuration %#x, IRQ enable %#x status %#x\n",
-	    (unsigned long)RSC_PHYS, *(volatile uint32_t *)rsc, *(volatile uint32_t *)(rsc + 0x0c),
-	    *(volatile uint32_t *)(rsc + RSC_TCS(0, 0x00)), *(volatile uint32_t *)(rsc + RSC_TCS(0, 0x04)));
 
 	for (unsigned t = 0; t < RSC_TCS_COUNT; t++) {
 		uint32_t enabled = *(volatile uint32_t *)(rsc + RSC_TCS(t, 0x1c));
@@ -486,67 +444,26 @@ static uint32_t
 cmd_db_address(const char *name)
 {
 	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
-	return cmd_db_lookup(db, CMD_DB_SIZE, name);
-}
+	char id[8] = { 0 };
 
-extern lck_mtx_t hakios_rsc_lock;
-/* Polaris TCS1 is shared with camera/audio. Use their lock and idle checks;
- * preserve the command words, never touch a busy slot or enable an IRQ. */
-static bool
-polaris_ddr_read(uint32_t address, uint32_t *value)
-{
-	if (pe_arm_get_soc_base_phys() != 0x00100000UL || value == NULL ||
-	    (address != cmd_db_address("MC0") && address != cmd_db_address("SH0") && address != cmd_db_address("ACV")) || address == 0) return false;
-	vm_offset_t base = ml_io_map(RSC_PHYS, RSC_SIZE), t = base + 0xd00 + 672;
-#define DDR_RD(off) (*(volatile uint32_t *)(t + (off)))
-#define DDR_WR(off, val) do { DDR_RD(off) = (val); __asm__ volatile("dsb sy" ::: "memory"); } while (0)
-	lck_mtx_lock(&hakios_rsc_lock);
-	if (DDR_RD(0x18) != 1 || DDR_RD(0x14) != 0 || DDR_RD(0x1c) != 0 || (*(volatile uint32_t *)(base + 0xd04) & 2)) {
-		tell("ddr-polaris: read unavailable status=%#x control=%#x enabled=%#x irq=%#x\n", DDR_RD(0x18), DDR_RD(0x14), DDR_RD(0x1c), *(volatile uint32_t *)(base + 0xd04));
-		lck_mtx_unlock(&hakios_rsc_lock); return false;
+	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
+		return 0;
 	}
-	uint32_t saved[4] = {DDR_RD(0x10), DDR_RD(0x30), DDR_RD(0x34), DDR_RD(0x38)};
-	DDR_WR(0x30, 0x108); DDR_WR(0x34, address); DDR_WR(0x38, 0);
-	DDR_WR(0x10, 1); DDR_WR(0x1c, 1); DDR_WR(0x14, 1u << 16);
-	(void)DDR_RD(0x14); DDR_WR(0x14, (1u << 16) | (1u << 24));
-	delay_for_interval(50, NSEC_PER_USEC);
-	unsigned i; for (i = 0; i < 2000 && DDR_RD(0x18) != 1; i++) delay_for_interval(5, NSEC_PER_USEC);
-	bool idle = DDR_RD(0x18) == 1, ok = idle && (DDR_RD(0x3c) & 0x10100) == 0x10100;
-	uint32_t response = ok ? DDR_RD(0x40) : 0;
-	tell("ddr-polaris: read transaction address=%#x idle=%d status=%#x response=%#x\n", address, idle, DDR_RD(0x3c), response);
-	if (idle) {
-		DDR_WR(0x14, 1u << 16); (void)DDR_RD(0x14); DDR_WR(0x14, 0); (void)DDR_RD(0x14);
-		DDR_WR(0x1c, 0); *(volatile uint32_t *)(base + 0xd08) = 2;
-		__asm__ volatile("dsb sy" ::: "memory");
-		for (i = 0; i < 200 && (*(volatile uint32_t *)(base + 0xd04) & 2); i++) delay_for_interval(5, NSEC_PER_USEC);
-		ok &= (*(volatile uint32_t *)(base + 0xd04) & 2) == 0;
-		DDR_WR(0x10, saved[0]); DDR_WR(0x30, saved[1]); DDR_WR(0x34, saved[2]); DDR_WR(0x38, saved[3]);
-	}
-	lck_mtx_unlock(&hakios_rsc_lock);
-	if (ok) *value = response;
-#undef DDR_RD
-#undef DDR_WR
-	return ok;
-}
+	strlcpy(id, name, sizeof(id));
+	for (unsigned s = 0; s < 8; s++) {
+		const struct cmd_db_slave *slave = &db->slave[s];
+		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
 
-static void
-polaris_ddr_probe(void)
-{
-	const char *names[] = {"MC0", "SH0", "ACV"};
-	for (unsigned i = 0; i < 3; i++) {
-		uint32_t address = cmd_db_address(names[i]), value = 0;
-		bool ok = polaris_ddr_read(address, &value);
-		tell("ddr-polaris: resource %s address %#x read=%d value=%#x; no resource write\n", names[i], address, ok, value);
-		if (!ok) break;
+		if (slave->id != CMD_DB_BCM || slave->header_offset >= CMD_DB_SIZE - 0x1000 || slave->count > 512) {
+			continue;
+		}
+		for (unsigned i = 0; i < slave->count; i++) {
+			if (memcmp(entry[i].id, id, sizeof(id)) == 0) {
+				return entry[i].address;
+			}
+		}
 	}
-}
-
-static void
-polaris_ddr_probe_worker(void *arg __unused, wait_result_t result __unused)
-{
-	delay_for_interval(30, NSEC_PER_SEC);
-	polaris_ddr_probe();
-	thread_terminate(current_thread());
+	return 0;
 }
 
 /* Up to three writes through command slot set 0, and the wait until RPMh has done them (as drivers/input/hakios.goodix.c) */
@@ -607,12 +524,6 @@ static void
 ddr_raise(void)
 {
 	uint32_t vote = 0x3fff;
-	/* The generic slot-0 writer does not share Polaris camera/audio locking or
-	 * restore firmware requests. Never use it on this board, even explicitly. */
-	if (pe_arm_get_soc_base_phys() == 0x00100000UL) {
-		tell("ddr-polaris: generic bandwidth writer disabled; no vote changed\n");
-		return;
-	}
 
 	PE_parse_boot_argn("ddr_vote", &vote, sizeof(vote));
 	ddr_mc0 = cmd_db_address("MC0");
@@ -856,7 +767,7 @@ static bool		govOn;
 static uint32_t		govMs = 100;			/* how often the load is sampled (cpufreq_gov_ms) */
 static uint32_t		govRateSamples = 2;		/* at most one row movement every this many samples (rate_limit) */
 static uint32_t		govTempCap = 85;		/* the temperature the ceiling is brought down at (cpufreq_gov) */
-static uint32_t		govFloor = 1600000;		/* the big cores never go below this for load alone */
+static uint32_t		govFloor = 1600000;		/* interactive big-core floor */
 static uint32_t		govCap[2];			/* the temperature ceiling in rows, per domain */
 static uint32_t		govLow;				/* the lowest row the big domain goes to */
 static uint64_t		govSamples, govMoves;
@@ -876,6 +787,41 @@ static void govTick(thread_call_param_t p0, thread_call_param_t p1);
 
 static bool govTouchBoost;
 static uint64_t govTouchUntil;
+static bool govTouchPending;
+static bool govSuspended; /* Last mode applied by the serialized governor worker. */
+extern bool hakios_polaris_display_suspended(void);
+extern bool sched_polaris_standby;
+static uint64_t govQuietSince;
+
+/* A preference for newly runnable work, never a CPU mask. Wait for a
+ * settled blank so lock animations and short blanks retain the fast path.
+ * A busy cluster or a display wake cancels the preference on that tick. */
+static void
+govPlacement(bool asleep)
+{
+	uint64_t now = mach_absolute_time(), dwell;
+	unsigned busy = govLoad[0] > govLoad[1] ? govLoad[0] : govLoad[1];
+	bool active = os_atomic_load(&sched_polaris_standby, relaxed);
+	bool want = active;
+
+	if (!asleep || busy >= 60 || govSensorFault) {
+		govQuietSince = 0;
+		want = false;
+	} else if (!active) {
+		if (busy > 22) {
+			govQuietSince = 0;
+			return;
+		}
+		if (!govQuietSince) govQuietSince = now;
+		nanoseconds_to_absolutetime(3ULL * NSEC_PER_SEC, &dwell);
+		want = now - govQuietSince >= dwell;
+	}
+	if (want != active) {
+		os_atomic_store(&sched_polaris_standby, want, relaxed);
+		tell("cpufreq: gov: standby placement %s, load %u/%u%%\n",
+		    want ? "little-first" : "normal", govLoad[1], govLoad[0]);
+	}
+}
 
 /* Touches only post a deadline and wake the existing governor worker. OSM writes stay on that worker,
  * and govDomain still applies the hardware top row and the current thermal ceiling. */
@@ -883,13 +829,14 @@ void
 hakios_cpufreq_touch(void)
 {
 	uint64_t now, deadline, previous;
-	if (!govTouchBoost || !govOn || govCall == NULL) {
+	if (!os_atomic_load(&govOn, acquire) || !govTouchBoost || hakios_polaris_display_suspended()) {
 		return;
 	}
 	now = mach_absolute_time();
 	clock_interval_to_deadline(400, NSEC_PER_MSEC, &deadline);
-	previous = os_atomic_xchg(&govTouchUntil, deadline, relaxed);
+	previous = os_atomic_xchg(&govTouchUntil, deadline, release);
 	if (previous <= now) {
+		os_atomic_store(&govTouchPending, true, release);
 		thread_call_enter(govCall);
 	}
 }
@@ -925,7 +872,10 @@ osm_floor_row(struct osm_domain * d, uint32_t khz)
  * five samples), and goes back up two samples after it has fallen four degrees.
  * At target + 10 C, or after ten missing samples, both domains drop to row zero.
  * Thermal limits override the load floors and touch boost.
- * cpufreq_lfloor=<MHz> sets the little-cluster load floor (default 576).
+ * The interactive floors and touch boost apply only with the display running.
+ * A stopped pipeline permits both domains to use their lowest valid OSM row.
+ * Audio, network and other background work still scale normally with load.
+ * cpufreq_lfloor=<MHz> sets the interactive little-cluster floor (default 576).
  *
  *   cpufreq_gov=<C>          the temperature the ceiling comes down at (55 to 110; 85)
  *   cpufreq_gov_ms=<ms>      how often the load is sampled (20 to 2000; 100)
@@ -971,7 +921,12 @@ govUtil(void)
 			govLoad[dom] = busy;
 		}
 	}
-	/* Smooth the sampled load before selecting an operating point for each cluster. */
+	/*
+	 * PELT's place: the load is read once every sample here, not on every scheduler tick, so a quarter of the new
+	 * reading goes into what the row is picked from. Without it a window that happens to catch the end of a frame
+	 * (92%) and one that catches the gap (70%) are two different rows, and the little cores move 15 <-> 17 every
+	 * 200 ms (370 movements in one run, 24 November).
+	 */
 	for (unsigned d = 0; d < 2; d++) {
 		govSmooth[d] = (govSmooth[d] * 3 + govLoad[d]) / 4;
 		govLoad[d] = govSmooth[d];
@@ -998,15 +953,14 @@ govRowFor(struct osm_domain * d, unsigned util)
 
 /* One domain to the row its own load asks for, under its ceiling, with no more than one movement a rate. */
 static void
-govDomain(struct osm_domain * d, int which, const char * name)
+govDomain(struct osm_domain * d, int which, const char * name, bool touch)
 {
 	uint32_t row = govRowFor(d, govLoad[which]);
-	bool touch = govTouchBoost && mach_absolute_time() < os_atomic_load(&govTouchUntil, relaxed);
 	if (touch) {
 		row = d->top;
 	}
 
-	uint32_t low = which == 1 ? govLow : govLowLittle;
+	uint32_t low = govSuspended ? 0 : (which == 1 ? govLow : govLowLittle);
 	if (row < low) row = low;
 	if (row > govCap[which]) {
 		row = govCap[which];
@@ -1030,7 +984,7 @@ govDomain(struct osm_domain * d, int which, const char * name)
 		cpu_gov_row_value = (int) row;
 	}
 	tell("cpufreq: gov: %s %u -> %u (%u MHz), load %u%%, reason %s\n", name, d->row, row, d->khz[row] / 1000,
-	    govLoad[which], touch ? "touch" : "load");
+	    govLoad[which], touch ? "touch" : (govSuspended ? "standby" : "load"));
 	osm_set(d, row);
 }
 
@@ -1092,9 +1046,31 @@ govSample(void)
 		}
 	}
 
-	govDomain(&osm[1], 1, "big");
+	/* Use one snapshot for both domains. Mode changes bypass rate limiting,
+	 * never the thermal ceiling, including when the sensor has failed. */
+	uint64_t touchUntil = os_atomic_load(&govTouchUntil, acquire);
+	bool suspended = hakios_polaris_display_suspended();
+	if (suspended != govSuspended) {
+		govSuspended = suspended;
+		govNeedUpdate = true;
+		tell("cpufreq: gov: display %s, interactive floors %s\n",
+		    suspended ? "asleep" : "awake", suspended ? "off" : "on");
+	}
+	/* A new touch may arrive as the display wakes during this sample. Only
+	 * discard the deadline observed before checking the display state. */
+	if (suspended && touchUntil != 0) {
+		(void)__atomic_compare_exchange_n(&govTouchUntil, &touchUntil, 0, false,
+		    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+	}
+	bool touch = !suspended && govTouchBoost &&
+	    mach_absolute_time() < os_atomic_load(&govTouchUntil, acquire);
+	govPlacement(suspended);
+	govDomain(&osm[1], 1, "big", touch);
 	if (osm[0].open) {
-		govDomain(&osm[0], 0, "little");
+		/* UI work normally wakes on a primary (big) core. Keep that
+		 * leading-edge boost, but let the little cluster follow its own
+		 * measured demand even during a continuous drag. */
+		govDomain(&osm[0], 0, "little", false);
 	}
 	govNeedUpdate = false;
 
@@ -1112,12 +1088,13 @@ govTick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	uint64_t deadline;
 
+	os_atomic_store(&govTouchPending, false, release);
 	govSample();
-	if (!govOn) {
-		return;
-	}
 	clock_interval_to_deadline(govMs, NSEC_PER_MSEC, &deadline);
 	thread_call_enter_delayed(govCall, deadline);
+	/* A delayed rearm replaces an immediate enter that raced this sample.
+	 * Replay only the leading edge, not every touch move. */
+	if (os_atomic_load(&govTouchPending, acquire)) thread_call_enter(govCall);
 }
 
 /*
@@ -1172,7 +1149,10 @@ govStart(void)
 	for (unsigned i = 0; topology != NULL && i < topology->num_cpus && i < MAX_CPUS; i++) {
 		govIdleValid[i] = ml_cpu_idle_time((int) i, &govLastIdle[i]);
 	}
-	govCall = thread_call_allocate(govTick, NULL);
+	/* Touch and timer callbacks must never race the same idle snapshots,
+	 * temperature history or OSM writes. Keep the existing call priority. */
+	govCall = thread_call_allocate_with_options(govTick, NULL, THREAD_CALL_PRIORITY_HIGH,
+	    THREAD_CALL_OPTIONS_ONCE);
 	if (govCall == NULL) {
 		tell("cpufreq: gov: no thread call; not started\n");
 		return;
@@ -1180,9 +1160,9 @@ govStart(void)
 	govSamples = 0;
 	govLastMove[0] = govLastMove[1] = 0;
 	mc = cpu_temperature_mc();
-	govOn = true;
 	clock_interval_to_deadline(govMs, NSEC_PER_MSEC, &deadline);
 	thread_call_enter_delayed(govCall, deadline);
+	os_atomic_store(&govOn, true, release);
 	tell("cpufreq: gov: schedutil: each domain's busiest core, 25%% headroom, one row every %u samples, looked at "
 	    "every %u ms; the temperature is the ceiling (%u C, big rows %u to %u = %u to %u MHz, little rows 0 to %u); "
 	    "%s\n", govRateSamples, govMs, govTempCap, govLow, osm[1].top, osm[1].khz[govLow] / 1000,
@@ -1233,20 +1213,11 @@ hakios_cpufreq_init(void)
 	uint32_t enabled = 0, membench = 0, cores[EPSS_DOMAINS] = { 0 }, before, here;
 
 	load_start();
-	/* The inherited automatic vote targets a different SoC. Polaris permits
-	 * only table inspection; an active read trial rebooted the phone. */
-	enabled = pe_arm_get_soc_base_phys() == 0x00100000UL ? 0 : 2;
+	enabled = 2;
 	PE_parse_boot_argn("ddr", &enabled, sizeof(enabled));
-	if (pe_arm_get_soc_base_phys() == 0x00100000UL && enabled >= 2) {
-		tell("ddr: Polaris active RPMh transactions withdrawn after reboot; disabled\n");
-		enabled = 0;
-	}
 	if (enabled == 1) {
 		ddr_look();
 		ddr_slots();
-	} else if (enabled == 3) {
-		thread_t worker;
-		if (kernel_thread_start(polaris_ddr_probe_worker, NULL, &worker) == KERN_SUCCESS) thread_deallocate(worker);
 	} else if (enabled == 2 && cpufreq_wanted()) {
 		ddr_raise();
 	}

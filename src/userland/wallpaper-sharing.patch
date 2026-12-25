@@ -1,0 +1,62 @@
+--- a/userland/build.sh
++++ b/userland/build.sh
+@@ -151,2 +151,3 @@
+ /polaris/lib/libhakios.sb.dylib SpringBoard
++/polaris/lib/lock-widget.dylib SpringBoard PosterBoard
+ /polaris/lib/libhakios.media.dylib mediaserverd
+@@ -258,2 +259,5 @@
+ 			-o obj/libhakios.sb.dylib src/inject_sb.c
++		$DYN -fobjc-arc -fblocks -dynamiclib -install_name /polaris/lib/lock-widget.dylib -framework Foundation -framework UIKit \
++			-o obj/lock-widget.dylib src/inject_lock_widgets.m
++		${LDID:-ldid} -S obj/lock-widget.dylib
+ 		# ... the tweak loader of the package manager's prefix (src/inject_tweaks.c): it goes into a
+@@ -395,2 +399,3 @@
+ 	cp obj/libhakios.dylib obj/libhakios.sb.dylib root/lib/
++	[ -f obj/lock-widget.dylib ] && cp obj/lock-widget.dylib root/lib/
+ 	[ -f obj/libhakios.media.dylib ] && cp obj/libhakios.media.dylib root/lib/     # (as with cpu_test)
+@@ -515,2 +520,6 @@
+ 	[ -n "$DARWIN_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $VOLUME $DARWIN/rootfs root/LaunchDaemons $DARWIN_JOBS
++	if [ -n "$DARWIN_JOBS" ]; then
++		python3 stage-sharing-services.py "$DARWIN" root
++		python3 stage-wallpaper-services.py "$DARWIN" root
++	fi
+ fi
+--- a/userland/src/HakiosMetalCA.m
++++ b/userland/src/HakiosMetalCA.m
+@@ -89,2 +89,4 @@
+ #include <sys/sysctl.h>
++#include "metal_ci_lookup.h"
++#include "metal_poster_usage.h"
+ #include <sys/stat.h>
+@@ -2134,3 +2136,4 @@
+ 		}
+-		if (!all && (name == NULL || strcmp(name, "backboardd") != 0)) {
++		BOOL poster = name != NULL && (!strcmp(name, "PhotosPosterProvider") || !strcmp(name, "AegirPoster") || !strcmp(name, "PosterBoard"));
++		if (!all && !poster && (name == NULL || strcmp(name, "backboardd") != 0)) {
+ 			HM_ONCE("%s is not shown the device: the window server alone is (metal_all=1: every process)\n", name ? name : "?");
+@@ -3559,3 +3562,3 @@
+ 	}
+-	usage = [descriptor usage];
++	usage = hm_poster_texture_usage(getprogname(), (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat], (unsigned)[descriptor sampleCount], (unsigned)[descriptor usage]);
+ 	/* the right to make views of it later: the view that changes nothing is made, one that reinterprets the format is
+@@ -3683,3 +3686,3 @@
+ 	}
+-	usage = [descriptor usage];
++	usage = hm_poster_texture_usage(getprogname(), (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat], (unsigned)[descriptor sampleCount], (unsigned)[descriptor usage]);
+ 	if (usage == MTLTextureUsageUnknown) {
+@@ -3778,2 +3781,15 @@
+ 	}
++	if (texture == NULL && plane == 0 && IOSurfaceGetPlaneCount(surface) <= 1 &&
++        hm_ci_lookup_copy(IOSurfaceGetPixelFormat(surface), (unsigned)[descriptor pixelFormat],
++            [descriptor width], [descriptor height], IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface),
++            IOSurfaceGetBytesPerRow(surface), IOSurfaceGetAllocSize(surface), (unsigned)usage)) {
++        hakios_metal_texture *copy = hakios_metal_texture_new_levels(_gpu, 2, (unsigned)[descriptor pixelFormat],
++            (unsigned)[descriptor width], 1, 1, (unsigned)MTLTextureUsageShaderRead);
++        if (copy != NULL) {
++            t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:copy descriptor:descriptor usage:MTLTextureUsageShaderRead];
++            [t hakiosShadow:surface];
++            HM_ONCE("Core Image lookup table sampled from a bounded row copy\n");
++            return t;
++        }
++    }
+ 	if (texture == NULL && IOSurfaceGetPlaneCount(surface) <= 1 && IOSurfaceGetBytesPerRow(surface) % 64 != 0 &&

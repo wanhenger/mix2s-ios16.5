@@ -45,6 +45,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniDisplayState.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+
 extern "C" void hakios_polaris_backlight_set(unsigned power) __attribute__((weak_import));
 
 /* IOConnectCallMethod selectors of the framebuffer user client (Darwin userland 16.5) */
@@ -119,12 +120,40 @@ static TUNABLE(uint32_t, gFBHeight, "fbheight", kFBDefaultHeight);
 #define kFBPointsHigh           812
 #define kFBDefaultScale         3
 static TUNABLE(uint32_t, gFBScale, "fbscale", 0);
-/* fbsubtype, fbscale and framebuffer geometry together define the display class presented to UIKit. */
+/*
+ * Boot-arg fbsubtype=N with fbscale and fbwidth/fbheight: a screen of another iPhone's class -- its pixels (fbwidth x
+ * fbheight, as given, not 375 x 812 points at fbscale), its scale and its artwork-device-subtype (the device tree's
+ * /product, what MobileGestalt's screen class, corner radius and artwork come from). UIKit picks the status bar's look
+ * by width, scale and corner radius together and has none for the iPhone X's 375 points at 2 ("No status bar visual
+ * provider ... rdar://45025538", a red bar), and PosterBoard drew no wallpaper there (2 November). fbwidth=828
+ * fbheight=1792 fbscale=2 fbsubtype=1792 is the iPhone XR's: 1.85 times fewer pixels than this one's to draw.
+ */
 static TUNABLE(uint32_t, gFBSubtype, "fbsubtype", 0);
 /* Boot-arg fbtrace=N: log the first N calls of every selector (default 3). */
 static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
 
-/* rec_ring wraps the capture buffer. rec_step controls spatial sampling and rec_mb bounds the memory reserved at boot. */
+/*
+ * A recording of the screen, for a machine one cannot look at while it runs (the phone is
+ * reached only through the boot loader, before and after the kernel).
+ * Boot-args rec_secs=N [rec_start=S] [rec_mb=M]: from S seconds after the first frame, for N
+ * seconds, every frame that is shown is also kept -- one pixel of every REC_STEP in each
+ * direction, three bytes a pixel -- in a piece of memory of M megabytes (default 480, which
+ * is 520 frames) that is left in place when the kernel returns to the loader. The loader
+ * hands it to the host ("xl recording"), where tools/recording.py makes a video of it.
+ *
+ *   struct rec_header, then per frame: struct rec_frame, width * height pixels (R, G, B)
+ *
+ * Boot-arg rec_ring=1: when the memory is full the recording does not stop but goes on over its
+ * oldest frames, so that what it holds at the end is the last of the run: for something that
+ * happens once in a long session, the run is ended right after it (five fingers) and the frames
+ * before it are there. The header ("RWREC003") says where the oldest frame is (frames are all
+ * the same size, one after the other) and when the recording began, in the kernel's time, for the
+ * frames to be matched with what the window server's per-frame lines (glframes=1,
+ * userland/src/eagl.c) say. rec_step=N (2 to 8, default 3) keeps one pixel of every N instead of 3:
+ * N = 4 holds 1.8 times as many frames, 6 four times. The memory is taken from the system's for the
+ * whole run: 640 MB of it under a long session of applications had Darwin killing processes for
+ * memory, SpringBoard and the window server among them (two respring in one run); 256 did not.
+ */
 static TUNABLE(uint32_t, gRecSeconds, "rec_secs", 0);
 static TUNABLE(uint32_t, gRecStart, "rec_start", 0);
 static TUNABLE(uint32_t, gRecMegabytes, "rec_mb", 480);
@@ -140,16 +169,40 @@ static TUNABLE(uint32_t, gDiff, "fb_diff", 0);
  * panel is worked out from the four of the picture around where it falls (bilinear).
  */
 static TUNABLE(uint32_t, gFilter, "fb_filter", 2);
-/* fb_filter=2 selects nearest-neighbour scaling while frames arrive rapidly, then redraws the settled frame with bilinear filtering. */
+/*
+ * fb_filter=2 (the default): nearest neighbour while frames come, bilinear once they stop. Bilinear costs: a frame
+ * took 3.6 ms to scale onto the panel as a rule and 11 ms for one in ten, at any priority (fb_pri), against 1.7 and
+ * 4.3 by nearest neighbour (touch_lat=1, 30 October) -- and at 120 Hz a refresh is 8.3 ms. What nearest neighbour
+ * gets wrong (a column in 25 and a row in 67 left out) does not show while the picture moves; so a frame drawn so is
+ * drawn again, filtered, when no other has come for SETTLE_MS: what stands still on the screen is the bilinear one.
+ *
+ * Frames that come slowly are filtered at once. The home screen's clock asks for 10 frames a second, and each was drawn
+ * by nearest neighbour and 40 ms later by bilinear: 51 frames and 51 drawn again in 5 seconds, every edge of a still screen
+ * moving back and forth (4 November, "the screen jerks all the time"). Nearest neighbour is for FAST_FRAMES in a row and on.
+ */
 #define SETTLE_MS       40
 #define FAST_FRAMES     2
 static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
-/* fb_ca_hz overrides the refresh rate reported to CoreAnimation. The physical panel uses fb_hz. */
+/*
+ * Boot-arg fb_ca_hz=N: the refresh rate told to CoreAnimation (IOMFBDisplayRefresh) when it is not to be fb_hz's. On
+ * this system CoreAnimation draws at half the rate it is told unless something asks it for more: told 120 it gave 60
+ * (tools/frames.py: frames every 16.7 ms, with or without CADisableMinimumFrameDurationOnPhone, CA_FORCE_120HZ and
+ * CA_ENABLE_HIGH_FRAME_RATE_RESTRICTION=0, 30 October). The refreshes themselves still come at fb_hz.
+ */
 static TUNABLE(uint32_t, gCARefreshHz, "fb_ca_hz", 0);
 static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 1);
-/* fb_threads selects one to eight workers for drawRows(). */
+/*
+ * Boot-arg fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see
+ * drawRows()). Three by default: a frame is in the panel's memory 3 ms after its turn instead of 9
+ * to 10 (the phone, 15 October; fb_threads=1 is how it was).
+ */
 static TUNABLE(uint32_t, gThreads, "fb_threads", 3);
-/* fb_pri sets the presenter and helper thread priority. Zero uses the kernel default. */
+/*
+ * Boot-arg fb_pri=N: the scheduling priority of the threads that put frames on the panel (the presenter and its
+ * helpers); 0 is the kernel's default for its threads. By default 92 (BASEPRI_PREEMPT): at the kernel's they lost the
+ * processors to the window server's own real-time threads under load, and a frame took 3.6 ms to put on the panel
+ * as a rule but 10.9 for one in ten (touch_lat=1, 30 October), more than the whole of a refresh at 120 Hz.
+ */
 static TUNABLE(uint32_t, gThreadPriority, "fb_pri", 92);
 extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void * parameter, integer_t priority,
     thread_t * new_thread);
@@ -204,7 +257,16 @@ static TUNABLE(uint32_t, gMeasure, "fb_measure", 0);
 #define INTF_TIMING_ENGINE_EN   0x000
 #define INTF_FRAME_COUNT        0x0ac
 #define INTF_LINE_COUNT         0x0b0                   /* the line the interface is scanning (Linux's dpu_hw_intf.c) */
-/* fb_beam schedules row updates behind the scan line when a valid interface line counter is available. */
+/*
+ * Boot-arg fb_beam=0: frames written to the panel's memory whenever their beat comes, as before. The panel reads the
+ * very memory this driver writes (one buffer, and it takes the scan 8.3 ms to read it, this driver 3 to write it): a
+ * frame written across the line being read came out torn, a piece of the last frame and a piece of this one, moving
+ * bands with doubled icons and text wherever something moved (3 November, seen on the phone and in screenshots).
+ * Now each thread's share of the rows waits for the scan to have passed it and is written behind the line being read,
+ * in time for the next scan to read all of the new frame: that scan shows the whole frame, nothing is ever read half
+ * written. The line comes from the interface's own counter; reads only. It is looked at a minute after the driver
+ * starts, with fb_measure's reads, and if it does not count as a line counter should, frames stay on their beat.
+ */
 static TUNABLE(uint32_t, gBeam, "fb_beam", 1);
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 /* (osfmk/arm/machine_routines.h keeps this behind PEXPERT_KERNEL_PRIVATE) */
@@ -221,14 +283,23 @@ static TUNABLE(uint64_t, gIntfPhysical, "fb_intf", 0);
 /* DPU register offsets and the FLUSH scanout sequence follow Dipper's SDM845 bring-up (commit 5fcd752). */
 /* fb_flip=1: enable two-buffer scanout with the Polaris SDM845 DPU. */
 static TUNABLE(uint32_t, gFBFlip, "fb_flip", 0);
-/* fb_filter=2 selects nearest-neighbour scaling while frames arrive rapidly, then redraws the settled frame with bilinear filtering. */
-static TUNABLE(uint32_t, gFBPace, "fb_pace", 0);   /* Optional frame pacing. */
+/*
+ * fb_pace=1: a swap is handed back only once the panel has taken the frame (the DPU's flush bit cleared), which is
+ * the frame boundary. It is the back pressure the window server needs: without it CoreAnimation draws again as
+ * soon as the GPU is done -- 227% of a processor at rest, 24 November, frames still 33 to 54 a second because
+ * nothing limited them. raphael's SwapWait is the same thing over the TE latch. fb_pace=0 leaves it out, for
+ * comparing.
+ */
+static TUNABLE(uint32_t, gFBPace, "fb_pace", 0);   /* (measured 25 November: waiting here only moved the delay, the frames kept coming -- fb_pace=1 to try it again) */
 /*
  * fb_native=2: a frame that is one full-panel surface is not copied into a scanout buffer at all --
  * the DPU is pointed at the surface's own pixels (the Mi 8's fb_native=2, without its pool: here the
  * surface must already be one physically contiguous run, see MiniIOSurfacePhysical()).
  */
 static TUNABLE(uint32_t, gFBNative, "fb_native", 0);
+/* Require a panel frame boundary as well as cleared flush bits before reusing a copy slot. */
+static TUNABLE(uint32_t, gFBCopyVGuard, "fb_vguard", 0);
+static TUNABLE(uint32_t, gFBCopyTriple, "fb_copy3", 0);
 static uint32_t gFBNativeFrames;
 static uint32_t gFBNativeMisses;
 /*
@@ -268,6 +339,64 @@ extern "C" uint64_t kvtophys(vm_offset_t va);
 extern "C" void loader_log_putc(char c);
 static volatile uint32_t * gFlipPipe, * gFlipCtl;
 static uint32_t gFlipBoot;
+/* SDM845 VIG0 QSEED3 RGB bilinear plan. Register facts are checked against
+ * Linux dpu_hw_{sspp,util}.c and dpu_plane.c; no LUT or mode timing changes.
+ * Caller must retire the preceding flush before applying/restoring geometry.
+ */
+static const uint32_t kNativeScaleOffsets[] = {
+    0x00, 0x08, 0x0c, 0x10, 0x24, 0x38,
+    0x100, 0x104, 0x108, 0x110, 0x114, 0x118, 0x120, 0x124, 0x128,
+    0xa10, 0xa14, 0xa18, 0xa1c, 0xa20, 0xa40, 0xa44, 0xa48,
+    0xa90, 0xa94, 0xa98, 0xa9c, 0xa04
+};
+struct NativeScalePlan { uint32_t values[sizeof(kNativeScaleOffsets) / sizeof(kNativeScaleOffsets[0])]; };
+struct NativeScaleState { NativeScalePlan saved; bool savedValid, active; };
+
+static bool
+nativeScaleBuild(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, uint32_t stride, NativeScalePlan *plan)
+{
+    if (plan == NULL || sw == 0 || sh == 0 || dw == 0 || dh == 0 ||
+        sw > 4096 || sh > 4096 || dw > 4096 || dh > 4096 ||
+        stride < (uint64_t) sw * 4 || stride > 0xffff || (stride & 3) != 0 ||
+        dw > sw * 2 || dh > sh * 2 || sw > dw * 2 || sh > dh * 2) return false;
+    uint32_t src = (sh << 16) | sw, dst = (dh << 16) | dw;
+    uint32_t sx = ((uint64_t) sw << 21) / dw, sy = ((uint64_t) sh << 21) / dh;
+    uint32_t values[] = {
+        src, 0, dst, 0, stride, 0x80000000u,
+        0, 0, src, 0, 0, src, 0, 0, src,
+        sx, sy, sx, sy, 0x03040304u, src, src, dst,
+        0, 0, 0, 0, 0xa0034401u
+    };
+    if (sw == dw && sh == dh) values[27] = 0x20004400u; // scaler bypass, same 8-bit/alpha interpretation
+    for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) plan->values[i] = values[i];
+    return true;
+}
+
+static void
+nativeScaleApply(NativeScaleState *state, volatile uint32_t *pipe, const NativeScalePlan &plan)
+{
+    if (!state->savedValid) {
+        for (unsigned i = 0; i < sizeof(kNativeScaleOffsets) / sizeof(kNativeScaleOffsets[0]); i++)
+            state->saved.values[i] = pipe[kNativeScaleOffsets[i] / 4];
+        state->savedValid = true;
+    }
+    for (unsigned i = 0; i < sizeof(kNativeScaleOffsets) / sizeof(kNativeScaleOffsets[0]); i++) {
+        uint32_t value = plan.values[i];
+        if (kNativeScaleOffsets[i] == 0x38) value |= state->saved.values[i]; // retain existing fetch/format flags
+        pipe[kNativeScaleOffsets[i] / 4] = value;
+    }
+    state->active = true;
+}
+
+static void
+nativeScaleRestore(NativeScaleState *state, volatile uint32_t *pipe)
+{
+    if (!state->savedValid || !state->active) return;
+    for (unsigned i = 0; i < sizeof(kNativeScaleOffsets) / sizeof(kNativeScaleOffsets[0]); i++)
+        pipe[kNativeScaleOffsets[i] / 4] = state->saved.values[i];
+    state->active = false;
+}
+
 
 static bool
 dpuWaitFlush(volatile uint32_t * ctl)
@@ -283,7 +412,11 @@ dpuWaitFlush(volatile uint32_t * ctl)
 	return true;
 }
 
-/* fb_filter=2 selects nearest-neighbour scaling while frames arrive rapidly, then redraws the settled frame with bilinear filtering. */
+/*
+ * The same, from a thread that may be put to sleep: the window server's swap waits here for the panel, and a busy
+ * loop over the flush bit spends the processor it is supposed to be saving (24 November: SpringBoard at 400% while
+ * the driver's own time went from 0.7 to 11 ms a frame -- the wait was spinning).
+ */
 static bool
 dpuWaitFlushSleeping(volatile uint32_t * ctl)
 {
@@ -299,10 +432,382 @@ dpuWaitFlushSleeping(volatile uint32_t * ctl)
 	return true;
 }
 
+/*
+ * The panel's pipeline is set up by the firmware and normally runs from boot to
+ * shutdown. The backlight is only the WLED; turning it off did not stop the
+ * display controller. Stop the active interface's timing engine (SDM845 DPU
+ * INTF) and, with display_sleep=2, gate the display clocks while the screen is
+ * dark. Registers and the MDSS power domain stay powered, so the exact timing,
+ * source address and pixel format survive for the wake path; the AP must not
+ * access the DPU while its core clocks are gated. A writer spans the entire
+ * presentation, including its final flip, or the retirement of a native swap.
+ */
+#define POLARIS_DISPCC_BASE       0x0af00000ull
+#define POLARIS_GCC_BASE          0x00100000ull
+#define POLARIS_INTF_FIRST        0x0006b000u
+#define POLARIS_INTF_STRIDE       0x00000800u
+#define POLARIS_INTF_COUNT        4u
+#define POLARIS_DISP_AXI_CBCR     0x0000b024u  /* GCC gcc_disp_axi_clk */
+#define DISPCC_MDSS_AXI_CBCR      0x00004008u
+#define DISPCC_MDSS_PCLK0_CBCR    0x00002004u
+#define DISPCC_MDSS_PCLK1_CBCR    0x00002008u
+#define DISPCC_MDSS_MDP_CBCR      0x0000200cu
+#define DISPCC_MDSS_ROT_CBCR      0x00002014u
+#define DISPCC_MDSS_MDP_LUT_CBCR  0x0000201cu
+#define DISPCC_MDSS_VSYNC_CBCR    0x00002024u
+#define DISPCC_MDSS_BYTE0_CBCR    0x00002028u
+#define DISPCC_MDSS_BYTE0_INTF_CBCR 0x0000202cu
+#define DISPCC_MDSS_BYTE1_CBCR    0x00002030u
+#define DISPCC_MDSS_BYTE1_INTF_CBCR 0x00002034u
+#define DISPCC_MDSS_ESC0_CBCR     0x00002038u
+#define DISPCC_MDSS_ESC1_CBCR     0x0000203cu
+
+/* Gate order; restore is the reverse, so the DPU's channels come up first. */
+static const uint32_t gDisplayClockOffsets[] = {
+	DISPCC_MDSS_PCLK0_CBCR, DISPCC_MDSS_PCLK1_CBCR,
+	DISPCC_MDSS_BYTE0_CBCR, DISPCC_MDSS_BYTE0_INTF_CBCR,
+	DISPCC_MDSS_BYTE1_CBCR, DISPCC_MDSS_BYTE1_INTF_CBCR,
+	DISPCC_MDSS_ESC0_CBCR, DISPCC_MDSS_ESC1_CBCR,
+	DISPCC_MDSS_VSYNC_CBCR, DISPCC_MDSS_ROT_CBCR,
+	DISPCC_MDSS_MDP_LUT_CBCR, DISPCC_MDSS_MDP_CBCR,
+	DISPCC_MDSS_AXI_CBCR, POLARIS_DISP_AXI_CBCR,
+};
+#define DISPLAY_CLOCK_COUNT (sizeof(gDisplayClockOffsets) / sizeof(gDisplayClockOffsets[0]))
+#define DISPLAY_CLOCK_MAX   16
+
+struct PolarisDisplayClock {
+	uint32_t offset;
+	uint32_t saved;
+};
+
+struct PolarisDisplayPower {
+	volatile uint32_t * mdss;
+	volatile uint32_t * dispcc;
+	volatile uint32_t * gcc;
+	volatile uint32_t * intf;
+	uint32_t timing;
+	struct PolarisDisplayClock clocks[DISPLAY_CLOCK_MAX];
+	unsigned clock_count;
+	unsigned restore_failures;
+	bool ready;
+	bool off;
+	bool debug;
+	int mode;                       /* display_sleep: 0 none, 1 timing, 2 clocks */
+};
+
+static struct PolarisDisplayPower gDisplayPower;
+static volatile bool gDisplayPipelineOff;
+static unsigned gDisplayWriters;
+class IOMobileFramebuffer;
+static IOMobileFramebuffer * gActiveFramebuffer;
+static IOLock * gDisplayPowerLock;
+
+/* The governor only relaxes its floors after the pipeline actually stopped. */
+extern "C" bool
+hakios_polaris_display_suspended(void)
+{
+	return __atomic_load_n(&gDisplayPower.off, __ATOMIC_ACQUIRE);
+}
+
+static inline bool
+displayWriterEnter(void)
+{
+	/* Pair with the gate close and final writer count check in polarisDisplayOff.
+	 * The reader and the power thread must not both miss the other's update. */
+	__atomic_add_fetch(&gDisplayWriters, 1, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&gDisplayPipelineOff, __ATOMIC_SEQ_CST)) {
+		__atomic_sub_fetch(&gDisplayWriters, 1, __ATOMIC_ACQ_REL);
+		return false;
+	}
+	return true;
+}
+
+static inline void
+displayWriterLeave(void)
+{
+	__atomic_sub_fetch(&gDisplayWriters, 1, __ATOMIC_ACQ_REL);
+}
+
+struct DisplayWriterGuard {
+	bool active;
+	DisplayWriterGuard(void) : active(displayWriterEnter()) { }
+	~DisplayWriterGuard(void) { if (active) displayWriterLeave(); }
+};
+
+static bool
+polarisDisplayInterface(volatile uint32_t * mdss, volatile uint32_t ** chosen)
+{
+	volatile uint32_t * first = NULL;
+
+	for (unsigned i = 0; i < POLARIS_INTF_COUNT; i++) {
+		volatile uint32_t * p = (volatile uint32_t *) ((uintptr_t) mdss +
+		    POLARIS_INTF_FIRST + i * POLARIS_INTF_STRIDE);
+		if ((p[INTF_TIMING_ENGINE_EN / 4] & 1u) == 0) {
+			continue;
+		}
+		if (first == NULL) {
+			first = p;
+		}
+		uint32_t before = p[INTF_FRAME_COUNT / 4];
+		IOSleep(2);
+		if (p[INTF_FRAME_COUNT / 4] != before) {
+			*chosen = p;
+			return true;
+		}
+	}
+	*chosen = first;
+	return first != NULL;
+}
+
+static bool
+polarisDisplayPrepare(struct PolarisDisplayPower * d, volatile uint32_t * intf)
+{
+	if (d->ready) {
+		return true;
+	}
+	uint32_t mode = 2;
+	(void) PE_parse_boot_argn("display_sleep", &mode, sizeof(mode));
+	if (mode > 2) {
+		mode = 2;
+	}
+	d->mode = (int) mode;
+	uint32_t debug = 0;
+	(void) PE_parse_boot_argn("display_sleep_debug", &debug, sizeof(debug));
+	d->debug = debug != 0;
+	if (mode == 0) {
+		d->ready = true;
+		return true;
+	}
+	if (intf == NULL) {
+		/* The fallback scans INTF0..3 above offset 0x6b000. Keep successful
+		 * mappings across retries if any later step fails. */
+		if (d->mdss == NULL) {
+			d->mdss = (volatile uint32_t *) ml_io_map((vm_offset_t) POLARIS_DPU_MDSS,
+			    POLARIS_INTF_FIRST + POLARIS_INTF_COUNT * POLARIS_INTF_STRIDE);
+		}
+		if (d->mdss == NULL) return false;
+		(void) polarisDisplayInterface(d->mdss, &intf);
+	}
+	if (intf == NULL) {
+		return false;
+	}
+	d->intf = intf;
+	if (mode >= 2) {
+		if (d->dispcc == NULL) d->dispcc = (volatile uint32_t *) ml_io_map((vm_offset_t) POLARIS_DISPCC_BASE, 0x10000);
+		if (d->gcc == NULL) d->gcc = (volatile uint32_t *) ml_io_map((vm_offset_t) POLARIS_GCC_BASE, 0x10000);
+		if (d->dispcc == 0 || d->gcc == 0) {
+			return false;
+		}
+	}
+	d->ready = true;
+	return true;
+}
+
+static void
+polarisDisplayWaitWriters(void)
+{
+	for (unsigned i = 0; i < 1000 && __atomic_load_n(&gDisplayWriters, __ATOMIC_ACQUIRE) != 0; i++) {
+		IOSleep(1);
+	}
+}
+
+/* SDM845 branch CBCRs report CLK_OFF at bit 31; the NoC FSM reports ON in
+ * bits 30:28. A branch is usable when either says the clock is running. */
+static bool
+polarisDisplayClockIsOn(uint32_t value)
+{
+	return (value & 0x80000000u) == 0 || (value & 0xf0000000u) == 0x20000000u;
+}
+
+static bool
+polarisDisplayClockWrite(struct PolarisDisplayPower * d, uint32_t offset, uint32_t value)
+{
+	if (offset == POLARIS_DISP_AXI_CBCR) {
+		d->gcc[offset / 4] = value;
+	} else {
+		d->dispcc[offset / 4] = value;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	return true;
+}
+
+static uint32_t
+polarisDisplayClockRead(struct PolarisDisplayPower * d, uint32_t offset)
+{
+	if (offset == POLARIS_DISP_AXI_CBCR) {
+		return d->gcc[offset / 4];
+	}
+	return d->dispcc[offset / 4];
+}
+
+static bool polarisDisplayDrain(IOMobileFramebuffer *fb);
+
+static bool
+polarisDisplayOff(struct PolarisDisplayPower * d, volatile uint32_t * intf)
+{
+	if (!d->ready && !polarisDisplayPrepare(d, intf)) {
+		IOLog("MiniIOMobileFramebuffer: display_sleep: cannot map the display blocks\n");
+		return false;
+	}
+	if (d->mode == 0 || d->off) {
+		return true;
+	}
+	__atomic_store_n(&gDisplayPipelineOff, true, __ATOMIC_SEQ_CST);
+	polarisDisplayWaitWriters();
+	if (__atomic_load_n(&gDisplayWriters, __ATOMIC_SEQ_CST) != 0) {
+		__atomic_store_n(&gDisplayPipelineOff, false, __ATOMIC_RELEASE);
+		IOLog("MiniIOMobileFramebuffer: display_sleep: a frame writer is still active\n");
+		return false;
+	}
+	if (gFlipCtl != NULL && !polarisDisplayDrain(gActiveFramebuffer)) {
+		__atomic_store_n(&gDisplayPipelineOff, false, __ATOMIC_RELEASE);
+		IOLog("MiniIOMobileFramebuffer: display_sleep: DPU flush did not settle\n");
+		return false;
+	}
+	volatile uint32_t * active = d->intf != NULL ? d->intf : intf;
+	if (active == NULL || (active[INTF_TIMING_ENGINE_EN / 4] & 1u) == 0) {
+		__atomic_store_n(&gDisplayPipelineOff, false, __ATOMIC_RELEASE);
+		IOLog("MiniIOMobileFramebuffer: display_sleep: no active display interface\n");
+		return false;
+	}
+	d->timing = active[INTF_TIMING_ENGINE_EN / 4];
+	active[INTF_TIMING_ENGINE_EN / 4] = d->timing & ~1u;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	IOSleep(2);
+	d->clock_count = 0;
+	if (d->mode >= 2) {
+		for (unsigned i = 0; i < DISPLAY_CLOCK_COUNT; i++) {
+			uint32_t offset = gDisplayClockOffsets[i];
+			uint32_t value = polarisDisplayClockRead(d, offset);
+			if ((value & 1u) == 0) {
+				continue;
+			}
+			if (d->clock_count < DISPLAY_CLOCK_MAX) {
+				d->clocks[d->clock_count].offset = offset;
+				d->clocks[d->clock_count].saved = value;
+				d->clock_count++;
+			}
+			if (d->debug) {
+				IOLog("MiniIOMobileFramebuffer: display_sleep: clock %#x %#x -> %#x\n",
+				    offset, value, value & ~1u);
+			}
+			(void) polarisDisplayClockWrite(d, offset, value & ~1u);
+		}
+	}
+	__atomic_store_n(&d->off, true, __ATOMIC_RELEASE);
+	IOLog("MiniIOMobileFramebuffer: display_sleep: timing off, %u clock branches gated (mode %d)\n",
+	    d->clock_count, d->mode);
+	return true;
+}
+
+static bool
+polarisDisplayOn(struct PolarisDisplayPower * d)
+{
+	if (d->mode == 0) {
+		return true;
+	}
+	if (!d->ready || !d->off) {
+		return true;
+	}
+	if (d->debug) IOLog("MiniIOMobileFramebuffer: display_sleep: on enter, %u clocks\n", d->clock_count);
+	for (unsigned i = d->clock_count; i > 0; i--) {
+		(void) polarisDisplayClockWrite(d, d->clocks[i - 1].offset, d->clocks[i - 1].saved);
+	}
+	/* Branch CBCRs report CLK_OFF at bit 31; do not touch the MDP/INTF
+	 * register block until every branch that was on before the stop is on
+	 * again. The hardware clock gate (DISPCC+0x8000) can make this take
+	 * longer than a fixed delay, and an access while it is still off has
+	 * been seen to panic the AP. */
+	bool clocks_on = false;
+	unsigned waited = 0;
+	for (; waited < 50; waited++) {
+		clocks_on = true;
+		for (unsigned i = 0; i < d->clock_count; i++) {
+			if ((d->clocks[i].saved & 0x80000000u) != 0) continue;
+			uint32_t value = polarisDisplayClockRead(d, d->clocks[i].offset);
+			if (!polarisDisplayClockIsOn(value)) {
+				clocks_on = false;
+				break;
+			}
+		}
+		if (clocks_on) break;
+		IOSleep(1);
+	}
+	if (!clocks_on) {
+		if (d->restore_failures++ < 8) {
+			IOLog("MiniIOMobileFramebuffer: display_sleep: clocks not ready after %u ms (mode %d)\n",
+			    waited, d->mode);
+			if (d->debug) {
+				for (unsigned i = 0; i < d->clock_count; i++) {
+					IOLog("MiniIOMobileFramebuffer: display_sleep: clock %#x saved=%#x now=%#x\n",
+					    d->clocks[i].offset, d->clocks[i].saved,
+					    polarisDisplayClockRead(d, d->clocks[i].offset));
+				}
+			}
+		}
+		return false;
+	}
+	IOSleep(1);
+	if (d->debug) {
+		for (unsigned i = 0; i < d->clock_count; i++) {
+			IOLog("MiniIOMobileFramebuffer: display_sleep: restored %#x saved=%#x now=%#x\n",
+			    d->clocks[i].offset, d->clocks[i].saved,
+			    polarisDisplayClockRead(d, d->clocks[i].offset));
+		}
+		IOLog("MiniIOMobileFramebuffer: display_sleep: clocks on after %u ms\n", waited);
+	}
+	volatile uint32_t * active = d->intf;
+	if (d->debug) IOLog("MiniIOMobileFramebuffer: display_sleep: writing timing %#x\n", d->timing);
+	active[INTF_TIMING_ENGINE_EN / 4] = d->timing;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	if (d->debug) IOLog("MiniIOMobileFramebuffer: display_sleep: timing written\n");
+	uint32_t before = active[INTF_FRAME_COUNT / 4];
+	unsigned moved = 0;
+	for (; moved < 100; moved++) {
+		IOSleep(1);
+		if (active[INTF_FRAME_COUNT / 4] != before) {
+			break;
+		}
+	}
+	if (moved == 100) {
+		IOLog("MiniIOMobileFramebuffer: display_sleep: timing on but the frame counter did not move\n");
+		return false;
+	}
+	__atomic_store_n(&d->off, false, __ATOMIC_RELEASE);
+	d->restore_failures = 0;
+	__atomic_store_n(&gDisplayPipelineOff, false, __ATOMIC_RELEASE);
+	IOLog("MiniIOMobileFramebuffer: display_sleep: timing on, %u clock branches restored (%u ms wait), frame counter moves\n",
+	    d->clock_count, waited);
+	return true;
+}
+
+
 /* Called after the other CPUs have stopped and before the loader reuses kernel memory. */
 extern "C" void
 MiniIOFlipQuiesce(void)
 {
+	if (gDisplayPower.off) {
+		for (unsigned i = gDisplayPower.clock_count; i > 0; i--) {
+			(void) polarisDisplayClockWrite(&gDisplayPower, gDisplayPower.clocks[i - 1].offset,
+			    gDisplayPower.clocks[i - 1].saved);
+		}
+		for (unsigned spin = 0; spin < 100000; spin++) {
+			bool on = true;
+			for (unsigned i = 0; i < gDisplayPower.clock_count; i++) {
+				if ((gDisplayPower.clocks[i].saved & 0x80000000u) != 0) continue;
+				if (!polarisDisplayClockIsOn(polarisDisplayClockRead(&gDisplayPower,
+				    gDisplayPower.clocks[i].offset))) {
+					on = false;
+					break;
+				}
+			}
+			if (on) break;
+		}
+		gDisplayPower.intf[INTF_TIMING_ENGINE_EN / 4] = gDisplayPower.timing;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		__atomic_store_n(&gDisplayPower.off, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&gDisplayPipelineOff, false, __ATOMIC_RELEASE);
+	}
 	if (gFlipPipe == NULL || gFlipCtl == NULL || gFlipBoot == 0) {
 		return;
 	}
@@ -396,8 +901,8 @@ public:
 	IOLock *        fLock;
 	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
 	bool            fFlipOn;                /* Polaris fb_flip: fBase is the backbuffer; the DPU scans fFlipFront */
-	uint8_t *       fFlipBuffer[2];
-	uint32_t        fFlipPhysical[2];
+	uint8_t *       fFlipBuffer[3];
+	uint32_t        fFlipPhysical[3];
 	IOMemoryDescriptor * fFlipDescriptor;
 	IOMemoryMap *   fFlipMap;
 	IOBufferMemoryDescriptor * fShadowBuffer; /* fb_flip: the picture is drawn here, cached, then written to the scanout buffer */
@@ -422,11 +927,20 @@ public:
 	 * object reference, keeps CoreAnimation from drawing into pixels the display is still reading.
 	 */
 	MiniIOSurface * fNativeHeld[3];
+	uint32_t        fNativeHeldSwap[3];
 	uint32_t        fNativeHeldFrame[3];    /* the interface's frame count when it was latched */
 	unsigned        fNativeHeldCount;
+	NativeScaleState fNativeScale;
+	unsigned        fNativePoolSlots;
+	IOBufferMemoryDescriptor *fNativeThirdCopy;
 	bool            fNativeReading;        /* the last submitted address is the newest native hold, else a copy buffer */
 	volatile uint32_t * fIntf;              /* the DSI interface's counters (INTF0..3), when one of them is the live one */
 	unsigned        fFlipFront;
+	unsigned        fCopySlots;             /* two by default; three only with active retirement guard */
+	uint32_t        fCopySubmittedFrame;
+	bool            fCopyAwaitFrame;
+	uint32_t        fCopyGuardWaits, fCopyGuardEarly, fCopyGuardTimeouts;
+	uint64_t        fCopyGuardWaitNs;
 	uint32_t        fFlipCount;
 	uint32_t        fPanelWidth, fPanelHeight, fRowBytes;
 	uint32_t        fWidth, fHeight;        /* the display as user space sees it */
@@ -449,6 +963,9 @@ public:
 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
 	unsigned        fSwapFirst, fSwapsWaiting;
+	struct SwapTicket { uint32_t id, waiters; bool active; } fSwapTickets[8];
+	uint32_t fDisplaySubmittedSwap;
+	bool fDisplaySubmittedPending;
 	/*
 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
 	 * (boot-arg fb_beat=0: at once): frames then follow each other at an even pace whatever
@@ -509,16 +1026,28 @@ public:
 
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	void flipSetup(void);
-	void flipPresent(void);
-	bool nativeHold(uint32_t sid);
+	void flipPresent(const DisplayWriterGuard &writer);
+	bool copyWaitReady(void);
+	unsigned copyNext(void);
+	bool nativeHold(uint32_t sid, uint32_t swap);
+	bool nativeRestoreShadow(void);
 	void nativeRelease(void);
 	void nativeReleaseAll(void);
 	void flipDisable(void);
+	bool displayPower(bool on);
 	void publishModes(void);
 	void publishRefresh(void);
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap);
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
+	void completeCopy(bool native = false);
+	bool trackSwapLocked(uint32_t id);
+	void finishSwapLocked(uint32_t id);
+	void finishSwap(uint32_t id);
+	bool swapWaitersLocked(void);
+	IOReturn waitForSwap(uint32_t id);
+	void retireNativeWaiters(void);
+	void completeLatchedSwap(void);
 	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
 	bool fSettling;                 /* drawing the last frame again, filtered (fb_filter=2) */
 	bool fFilterFrame;              /* this frame came slowly: filtered as it is (fb_filter=2) */
@@ -565,7 +1094,18 @@ setNumber(OSDictionary * dict, const char * key, uint64_t value)
 #define kFBTimingID     1
 #define kFBColorID      1
 
-/* IOMFBDisplayRefresh uses 32.32 fixed-point seconds, except for the MachTime step. A fixed-rate panel uses a single interval. */
+/*
+ * The refresh the window server clocks its frames by: the property IOMFBDisplayRefresh, a dictionary of the shortest
+ * interval between refreshes, the longest, and the step between them (QuartzCore, windowserver-apple-display.cpp:
+ * displayMinRefreshInterval, displayRefreshStepMachTime; CoreMedia's FPSupport: displayMaxRefreshInterval,
+ * displayRefreshStep). Without it CoreAnimation takes a built-in panel for a 60 Hz one whatever its timing says: the
+ * mode it makes is "internal_panel (fixed)" at 60, UIScreen's maximumFramesPerSecond is 60, and frames came at 60 on
+ * the 120 Hz panel (userland/src/fps_info.m, 30 October).
+ * The intervals are in units of 2^-32 of a second (32.32 fixed point), not in mach_absolute_time's: given 1/120 s in
+ * the phone's ticks (160000 of 19.2 MHz) CoreAnimation answered a refresh rate of 26844 a second, which is
+ * 2^32 / 160000. Only the step whose name says MachTime is in ticks. This panel does not vary its rate, so all of
+ * them are the one interval, fb_hz's.
+ */
 void
 IOMobileFramebuffer::publishRefresh(void)
 {
@@ -675,16 +1215,20 @@ IOMobileFramebuffer::flipSetup(void)
 	ctl = (volatile uint32_t *) (mdss + POLARIS_DPU_CTL0);
 	/*
 	 * fb_native=2: the interface's own frame counter, for knowing when the panel has moved off a surface. The four
-	 * interfaces follow the DPU's control blocks (SDM845: 0xae94000, one every 0x1000); the one whose timing engine
+	 * interfaces use SDM845's catalogue, relative to MDP 0xae01000: INTF0
+	 * at +0x6a000 (physical 0xae6b000), then one every 0x800. The one whose timing engine
 	 * is on and whose frame count moves is the panel's.
 	 */
-	if (gFBNative == 2) {
-		vm_offset_t intfs = ml_io_map((vm_offset_t) (POLARIS_DPU_MDSS + 0x94000), 0x4000);
+	if (gFBNative == 2 || gFBCopyVGuard != 0) {
+		vm_offset_t intfs = ml_io_map((vm_offset_t) (POLARIS_DPU_MDSS + 0x6b000), 0x2000);
 
 		for (unsigned i = 0; intfs != 0 && i < 4; i++) {
-			volatile uint32_t * p = (volatile uint32_t *) (intfs + i * 0x1000);
+			volatile uint32_t * p = (volatile uint32_t *) (intfs + i * 0x800);
 			uint32_t first;
 
+			if (gFBCopyVGuard != 0) IOLog("MiniIOMobileFramebuffer: fb_vguard: probe interface %u at %#llx enabled %#x frame %u\n",
+			    i, (unsigned long long) (POLARIS_DPU_MDSS + 0x6b000 + i * 0x800),
+			    p[INTF_TIMING_ENGINE_EN / 4], p[INTF_FRAME_COUNT / 4]);
 			if ((p[INTF_TIMING_ENGINE_EN / 4] & 1) == 0) {
 				continue;
 			}
@@ -694,13 +1238,13 @@ IOMobileFramebuffer::flipSetup(void)
 			}
 			if (p[INTF_FRAME_COUNT / 4] != first) {
 				fIntf = p;
-				IOLog("MiniIOMobileFramebuffer: fb_native=2: interface %u counts frames (%u in 20 ms); a surface is let go of when the panel has moved on\n",
+				IOLog("MiniIOMobileFramebuffer: fb_flip: interface %u counts frames (%u in 20 ms); a surface is let go of when the panel has moved on\n",
 				    i, p[INTF_FRAME_COUNT / 4] - first);
 				break;
 			}
 		}
 		if (fIntf == NULL) {
-			IOLog("MiniIOMobileFramebuffer: fb_native=2: no interface counts frames; a surface is let go of two latches later\n");
+			IOLog("MiniIOMobileFramebuffer: fb_flip: no interface counts frames; copy frame-boundary guard unavailable\n");
 		}
 	}
 	expectedSize = (fPanelHeight << 16) | fPanelWidth;
@@ -755,12 +1299,16 @@ IOMobileFramebuffer::flipSetup(void)
 	 */
 	native = false;
 	if (gFBNative == 2) {
-		uint64_t slot = round_page((uint64_t) PAGE_SIZE + (uint64_t) 4352 * 2160);
+		uint64_t slot = round_page((uint64_t) PAGE_SIZE + (((uint64_t) fWidth * 4 + 255) & ~255ull) * fHeight);
 
-		if (physical + slotSize + slot * 3 <= POLARIS_DISPLAY_BASE + POLARIS_DISPLAY_BYTES) {
+		fNativePoolSlots = physical >= POLARIS_DISPLAY_BASE && physical + slotSize <= POLARIS_DISPLAY_BASE + POLARIS_DISPLAY_BYTES &&
+		    fWidth > 0 && fWidth <= 4096 && fHeight > 0 && fHeight <= 4096 ?
+		    (unsigned) ((POLARIS_DISPLAY_BASE + POLARIS_DISPLAY_BYTES - physical - slotSize) / slot) : 0;
+		if (fNativePoolSlots > 3) fNativePoolSlots = 3;
+		if (fNativePoolSlots >= 2) {
 			native = true;
 		} else {
-			gFlipWhy = "no room for three native slots in the 36 MiB region";
+			gFlipWhy = "no room for two native slots in the existing display reservation";
 			IOLog("MiniIOMobileFramebuffer: fb_native=2: three %llu-byte slots after the framebuffer do not fit the 36 MiB region; copying\n",
 			    (unsigned long long) slot);
 		}
@@ -820,8 +1368,19 @@ IOMobileFramebuffer::flipSetup(void)
 		}
 	}
 	if (!native) {
-		/* fb_filter=2 selects nearest-neighbour scaling while frames arrive rapidly, then redraws the settled frame with bilinear filtering. */
-		scanout = ml_io_map_unmappable((vm_offset_t) slotPhysical, (vm_size_t) (slotSize * 2), VM_WIMG_DEFAULT);
+		/*
+		 * The two scanout buffers after the one the loader left: mapped cached, not write-combined. A frame written
+		 * into a write-combined (uncached) mapping costs about 10 ms of the driver's time on this phone, against
+		 * about 2 in memory the processor caches -- the difference between 40 and 60 frames a second (24 November:
+		 * 12 ms a frame with every frame written there, 44 to 53 a second). The panel reads memory, not caches, so
+		 * what is written is cleaned to the point of coherency before the DPU is pointed at it (flipPresent()).
+		 */
+		if (gFBCopyTriple != 0 && gFBCopyVGuard != 0 && fIntf != NULL && gFBNative == 0 &&
+		    slotPhysical + slotSize * 3 <= POLARIS_DISPLAY_BASE + POLARIS_DISPLAY_BYTES &&
+		    slotPhysical + slotSize * 3 <= 0x100000000ull) {
+			fCopySlots = 3;
+		}
+		scanout = ml_io_map_unmappable((vm_offset_t) slotPhysical, (vm_size_t) (slotSize * fCopySlots), VM_WIMG_DEFAULT);
 		if (scanout == 0) {
 			IOLog("MiniIOMobileFramebuffer: fb_flip: cannot map the scanout buffers at %#llx in cached memory; using the boot framebuffer\n",
 			    (unsigned long long) slotPhysical);
@@ -831,6 +1390,12 @@ IOMobileFramebuffer::flipSetup(void)
 		fFlipPhysical[1] = (uint32_t) (slotPhysical + slotSize);
 		fFlipBuffer[0] = (uint8_t *) scanout;
 		fFlipBuffer[1] = (uint8_t *) scanout + slotSize;
+		if (fCopySlots == 3) {
+			fFlipPhysical[2] = (uint32_t) (slotPhysical + slotSize * 2);
+			fFlipBuffer[2] = (uint8_t *) scanout + slotSize * 2;
+			IOLog("MiniIOMobileFramebuffer: fb_copy3: active, third slot %#x, %llu bytes per slot\n",
+			    fFlipPhysical[2], (unsigned long long) slotSize);
+		}
 	}
 	/*
 	 * The picture is drawn into a cached buffer and written to the scanout buffer once a frame: a frame that is not
@@ -856,13 +1421,31 @@ IOMobileFramebuffer::flipSetup(void)
 		 * holds a state page and a 1080x2160 picture with the row the window server asks for (1088 pixels, 4352
 		 * bytes).
 		 */
-		uint64_t slot = round_page((uint64_t) PAGE_SIZE + (uint64_t) 4352 * 2160);
+		uint64_t slot = round_page((uint64_t) PAGE_SIZE + (((uint64_t) fWidth * 4 + 255) & ~255ull) * fHeight);
 		uint64_t poolBase = physical + slotSize;
 
-		IOLog("MiniIOMobileFramebuffer: fb_native=2: three scanout slots at %#llx, %llu bytes each; the framebuffer at %#llx is the scanout buffer\n",
-		    (unsigned long long) poolBase, (unsigned long long) slot, (unsigned long long) physical);
-		gFlipWhy = "native: three slots of the reserved region below 4 GiB";
-		MiniIOSurfaceSetScanoutPool(poolBase, slot * 3, slot);
+		IOLog("MiniIOMobileFramebuffer: fb_native=2: %u native slots at %#llx, %llu bytes each for %ux%u; separate copy fallback\n",
+		    fNativePoolSlots, (unsigned long long) poolBase, (unsigned long long) slot, fWidth, fHeight);
+		gFlipWhy = "native: geometry-sized slots in original display reservation";
+		MiniIOSurfaceSetScanoutPool(poolBase, slot * fNativePoolSlots, slot);
+	}
+	if (native && gFBCopyTriple != 0 && gFBCopyVGuard != 0 && fIntf != NULL) {
+		fNativeThirdCopy = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, (mach_vm_size_t) slotSize, 0xffffffffULL);
+		IOByteCount length = 0;
+		IOPhysicalAddress address = fNativeThirdCopy != NULL ? fNativeThirdCopy->getPhysicalSegment(0, &length, 0) : 0;
+		if (address != 0 && length >= slotSize && address + slotSize <= 0x100000000ull &&
+		    fNativeThirdCopy->getBytesNoCopy() != NULL &&
+		    (address + slotSize <= POLARIS_DISPLAY_BASE || address >= POLARIS_DISPLAY_BASE + POLARIS_DISPLAY_BYTES) &&
+		    (address + slotSize <= fFlipPhysical[0] || address >= fFlipPhysical[0] + slotSize) &&
+		    (address + slotSize <= fFlipPhysical[1] || address >= fFlipPhysical[1] + slotSize)) {
+			fFlipBuffer[2] = (uint8_t *) fNativeThirdCopy->getBytesNoCopy();
+			fFlipPhysical[2] = (uint32_t) address;
+			fCopySlots = 3;
+		} else if (fNativeThirdCopy != NULL) {
+			fNativeThirdCopy->release(); fNativeThirdCopy = NULL;
+		}
+		IOLog("MiniIOMobileFramebuffer: native-scale: copy fallback has %u guarded slots\n", fCopySlots);
 	}
 	gFlipPipe = pipe;
 	gFlipCtl = ctl;
@@ -880,6 +1463,11 @@ IOMobileFramebuffer::flipDisable(void)
 	if (!fFlipOn) {
 		return;
 	}
+	if (fNativeReading) {
+		IOLog("MiniIOMobileFramebuffer: native-scale: retaining current native image after timeout\n");
+		return;
+	}
+	nativeScaleRestore(&fNativeScale, gFlipPipe);
 	if (fShadow != NULL && fShadowValid) {
 		memcpy(fFlipBuffer[0], fShadow, (size_t) bytes);
 	} else if (fBase != fFlipBuffer[0] && fBase != NULL) {
@@ -904,20 +1492,118 @@ IOMobileFramebuffer::flipDisable(void)
 	    fFlipPhysical[0], restored ? "latched" : "may not be");
 }
 
-void
-IOMobileFramebuffer::flipPresent(void)
+/* Called under fLock before reusing either live slot in double mode, or before
+ * submitting a prepared free third slot. Triple mode never prepares either of
+ * the two most recently submitted slots until their retirement is confirmed.
+ * A cleared flush register alone is not the frame-boundary observation. The
+ * counter snapshot is taken after posting the flip, so even a boundary racing
+ * that write cannot be mistaken for a future one. This conservative race can
+ * delay one reuse, never authorize an early reuse. No fixed extra-frame sleep.
+ */
+unsigned
+IOMobileFramebuffer::copyNext(void)
 {
+    return fCopySlots == 3 ? (fFlipFront + 1) % 3 : 1 - fFlipFront;
+}
+
+/* The power lock is held, new writers are excluded and the clocks are still
+ * running. Confirm the last real latch before stopping the frame counter.
+ * Leave the current scanout surface held across sleep. */
+static bool
+polarisDisplayDrain(IOMobileFramebuffer *fb)
+{
+	if (fb == NULL || !fb->fFlipOn) return dpuWaitFlushSleeping(gFlipCtl);
+	IOLockLock(fb->fLock);
+	bool ready = fb->copyWaitReady();
+	if (ready) {
+		fb->completeLatchedSwap();
+		fb->nativeRelease();
+	}
+	IOLockUnlock(fb->fLock);
+	return ready;
+}
+
+bool
+IOMobileFramebuffer::displayPower(bool on)
+{
+	IOLock * lock = gDisplayPowerLock;
+
+	if (lock == NULL) {
+		lock = IOLockAlloc();
+		if (lock == NULL) return false;
+		gDisplayPowerLock = lock;
+	}
+	IOLockLock(lock);
+	bool result = on ? polarisDisplayOn(&gDisplayPower) : polarisDisplayOff(&gDisplayPower, fIntf);
+	/* Both a successful wake and an aborted gate can make the panel available.
+	 * Synchronize with the presenter's condition check to avoid a lost wake. */
+	if ((on || !result) && !__atomic_load_n(&gDisplayPipelineOff, __ATOMIC_ACQUIRE)) {
+		IOLockLock(fSwapLock);
+		IOLockWakeup(fSwapLock, fSwap, false);
+		IOLockUnlock(fSwapLock);
+	}
+	IOLockUnlock(lock);
+	return result;
+}
+
+extern "C" bool
+hakios_polaris_display_power(unsigned on)
+{
+	IOMobileFramebuffer * fb = gActiveFramebuffer;
+
+	if (fb == NULL) {
+		return false;
+	}
+	return fb->displayPower(on != 0);
+}
+
+bool
+IOMobileFramebuffer::copyWaitReady(void)
+{
+    if (gFBCopyVGuard == 0 || fIntf == NULL || !fCopyAwaitFrame) {
+        return dpuWaitFlushSleeping(gFlipCtl);
+    }
+    uint64_t began = mach_absolute_time(), ns = 0;
+    bool waited = false, early = false;
+    for (;;) {
+        uint32_t flush = gFlipCtl[POLARIS_DPU_FLUSH / 4] & 1;
+        uint32_t frame = fIntf[INTF_FRAME_COUNT / 4];
+        if (flush == 0 && frame != fCopySubmittedFrame) {
+            fCopyAwaitFrame = false;
+            if (waited) {
+                absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+                fCopyGuardWaitNs += ns;
+            }
+            return true;
+        }
+        if (!waited) { fCopyGuardWaits++; waited = true; }
+        if (flush == 0 && !early) { fCopyGuardEarly++; early = true; }
+        absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+        if (ns >= DPU_FLUSH_TIMEOUT_NS) {
+            fCopyGuardTimeouts++;
+            fCopyGuardWaitNs += ns;
+            return false; // do not overwrite an unretired scanout slot
+        }
+        IOSleep(1);
+    }
+}
+
+void
+IOMobileFramebuffer::flipPresent(const DisplayWriterGuard &writer)
+{
+	/* A gate request cannot interrupt an admitted frame halfway through. */
 	unsigned next;
 
+	if (!writer.active) return;
 	if (!fFlipOn) {
 		return;
 	}
-	if (!dpuWaitFlushSleeping(gFlipCtl)) {
+	if (fCopySlots != 3 && !dpuWaitFlushSleeping(gFlipCtl)) {
 		IOLog("MiniIOMobileFramebuffer: fb_flip: previous DPU flush did not complete\n");
 		flipDisable();
 		return;
 	}
-	next = 1 - fFlipFront;
+	next = copyNext();
 	if (fShadow != NULL && !fDirect) {
 		memcpy(fFlipBuffer[next], fShadow, (size_t) fRowBytes * fPanelHeight);
 	}
@@ -925,10 +1611,19 @@ IOMobileFramebuffer::flipPresent(void)
 	/* the frame is in memory the processor caches: out of the cache, or the DPU reads what was there before */
 	nativeInvalidate(fFlipBuffer[next], (size_t) fRowBytes * fPanelHeight);
 	__asm__ volatile ("dsb sy" ::: "memory");
+	if (fCopySlots == 3 && !copyWaitReady()) {
+		if (fCopyGuardTimeouts <= 3) IOLog("MiniIOMobileFramebuffer: fb_copy3: no confirmed boundary in 40 ms; prepared frame skipped\n");
+		return; // keep the old submission and both scanout slots intact
+	}
+	nativeScaleRestore(&fNativeScale, gFlipPipe);
 	gFlipPipe[POLARIS_DPU_SRC_ADDR / 4] = fFlipPhysical[next];
 	__asm__ volatile ("dsb sy" ::: "memory");
 	gFlipCtl[POLARIS_DPU_FLUSH / 4] = 1;
 	__asm__ volatile ("dsb sy" ::: "memory");
+	if (gFBCopyVGuard != 0 && fIntf != NULL) {
+		fCopySubmittedFrame = fIntf[INTF_FRAME_COUNT / 4];
+		fCopyAwaitFrame = true;
+	}
 	/*
 	 * The flush is taken at the panel's next frame boundary, so waiting for its bit to clear here waits for that
 	 * boundary -- half a refresh of the driver's time, every frame, with the next frame's drawing behind it (24
@@ -937,10 +1632,15 @@ IOMobileFramebuffer::flipPresent(void)
 	 */
 	fFlipFront = next;
 	fNativeReading = false;
-	fBase = fShadow != NULL ? fShadow : fFlipBuffer[1 - fFlipFront];
+	fBase = fShadow != NULL ? fShadow : fFlipBuffer[copyNext()];
 	if (++fFlipCount <= 4 || fFlipCount % 300 == 0) {
 		IOLog("MiniIOMobileFramebuffer: fb_flip: latched buffer %u at %#x (flip %u)\n", fFlipFront,
 		    fFlipPhysical[fFlipFront], fFlipCount);
+		if (gFBCopyVGuard != 0) {
+			IOLog("MiniIOMobileFramebuffer: fb_vguard: counter %s, waits %u early-flush %u timeouts %u wait-us %llu copy-slots %u\n",
+			    fIntf != NULL ? "active" : "unavailable", fCopyGuardWaits, fCopyGuardEarly, fCopyGuardTimeouts,
+			    fCopyGuardWaitNs / 1000, fCopySlots);
+		}
 	}
 }
 
@@ -949,7 +1649,22 @@ IOMobileFramebuffer::flipPresent(void)
  * boundary. Never free the current surface merely to make room for another hold.
  */
 bool
-IOMobileFramebuffer::nativeHold(uint32_t sid)
+IOMobileFramebuffer::nativeRestoreShadow(void)
+{
+	if (fShadowValid || !fNativeReading) return true;
+	if (fShadow == NULL || fNativeHeldCount == 0) return false;
+	MiniIOSurface *s = fNativeHeld[fNativeHeldCount - 1];
+	if (!MiniIOSurfaceDrawn(s, SWAP_GPU_MS)) return false;
+	int32_t src[4] = {0, 0, (int32_t) s->info.width, (int32_t) s->info.height};
+	int32_t dst[4] = {0, 0, (int32_t) fWidth, (int32_t) fHeight};
+	fBase = fShadow; fDirect = false;
+	drawLayer(s, src, dst);
+	fShadowValid = true;
+	return true;
+}
+
+bool
+IOMobileFramebuffer::nativeHold(uint32_t sid, uint32_t swap)
 {
 	MiniIOSurface * s;
 	uint32_t frame = fIntf != NULL ? fIntf[INTF_FRAME_COUNT / 4] : 0;
@@ -962,6 +1677,7 @@ IOMobileFramebuffer::nativeHold(uint32_t sid)
 		return false;
 	}
 	fNativeHeld[fNativeHeldCount] = s;
+	fNativeHeldSwap[fNativeHeldCount] = swap;
 	fNativeHeldFrame[fNativeHeldCount] = frame;
 	fNativeHeldCount++;
 	return true;
@@ -976,13 +1692,14 @@ IOMobileFramebuffer::nativeRelease(void)
 
 	for (unsigned i = 0; i < fNativeHeldCount; i++) {
 		bool gone = (!fNativeReading || i + 1 < fNativeHeldCount) &&
-		    (fIntf == NULL || (int32_t) (frame - fNativeHeldFrame[i]) >= 1);
+		    (fIntf == NULL || (int32_t) (frame - fNativeHeldFrame[i]) >= 2);
 
 		if (gone) {
 			MiniIOSurfaceDisplayDrop(fNativeHeld[i]);
 			continue;
 		}
 		fNativeHeld[kept] = fNativeHeld[i];
+		fNativeHeldSwap[kept] = fNativeHeldSwap[i];
 		fNativeHeldFrame[kept] = fNativeHeldFrame[i];
 		kept++;
 	}
@@ -994,6 +1711,7 @@ IOMobileFramebuffer::nativeReleaseAll(void)
 {
 	while (fNativeHeldCount != 0) {
 		fNativeHeldCount--;
+		finishSwap(fNativeHeldSwap[fNativeHeldCount]);
 		MiniIOSurfaceDisplayDrop(fNativeHeld[fNativeHeldCount]);
 		fNativeHeld[fNativeHeldCount] = NULL;
 	}
@@ -1023,6 +1741,9 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	fLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
+	if (gDisplayPowerLock == NULL) gDisplayPowerLock = IOLockAlloc();
+	bzero(fSwapTickets, sizeof(fSwapTickets));
+	fDisplaySubmittedSwap = 0; fDisplaySubmittedPending = false;
 	if (panel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
 		IOLog("MiniIOMobileFramebuffer: no thread to put frames on the panel with\n");
 		return false;
@@ -1041,13 +1762,21 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	fBase = (uint8_t *) vinfo.v_baseaddr;
 	fFlipOn = false;
-	fFlipBuffer[0] = fFlipBuffer[1] = NULL;
-	fFlipPhysical[0] = fFlipPhysical[1] = 0;
+	fFlipBuffer[0] = fFlipBuffer[1] = fFlipBuffer[2] = NULL;
+	fFlipPhysical[0] = fFlipPhysical[1] = fFlipPhysical[2] = 0;
+	fCopySlots = 2;
 	fFlipDescriptor = NULL;
 	fFlipMap = NULL;
 	fFlipFront = fFlipCount = 0;
+	fCopySubmittedFrame = 0;
+	fCopyAwaitFrame = false;
+	fCopyGuardWaits = fCopyGuardEarly = fCopyGuardTimeouts = 0;
+	fCopyGuardWaitNs = 0;
 	fNativeHeldCount = 0;
 	fNativeReading = false;
+	fNativeScale.savedValid = fNativeScale.active = false;
+	fNativePoolSlots = 0;
+	fNativeThirdCopy = NULL;
 	fPanelWidth = vinfo.v_width;
 	fPanelHeight = vinfo.v_height;
 	fRowBytes = vinfo.v_rowbytes;
@@ -1086,6 +1815,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
 	    fPanelWidth, fPanelHeight, fRowBytes);
 	flipSetup();
+	gActiveFramebuffer = this;
 
 	if (gRecSeconds != 0) {
 		/* one piece of physical memory: the loader will send it over USB as it lies */
@@ -1270,6 +2000,46 @@ struct RowJob {
 	uint64_t        scan;           /* fb_beam: when the scan that is to show the frame begins (0: write at once) */
 };
 
+static inline void mv_app_over_lanes(uint32_t *destination, uint32_t source)
+{
+    uint32_t a = source >> 24;
+    if (a == 0) return;
+    if (a == 255) { *destination = source; return; }
+    /* RB in the low half, GA in the high half, each byte in its own 16-bit
+     * lane. 255*255 + 128 + 254 fits in 16 bits, so all four round independently. */
+    const uint64_t m=0x00ff00ff00ff00ffULL;
+    uint64_t d=*destination, s=source;
+    d=(d | (d<<24)) & m;
+    s=(s | (s<<24)) & m;
+    uint64_t t=d*(255-a)+0x0080008000800080ULL;
+    uint64_t sum=s+(((t+((t>>8)&m))>>8)&m);
+    uint64_t carry=sum & (m+0x0001000100010001ULL);
+    sum=(sum | (carry-(carry>>8))) & m;
+    *destination=(uint32_t)(sum | (sum>>24));
+}
+static inline void mv_app_groups(uint32_t *d,const uint32_t *s,int n)
+{
+    const uint64_t alpha=0xff000000ff000000ULL;
+    while(n>=4){
+        uint64_t lo,hi;
+        __builtin_memcpy(&lo,s,8);
+        __builtin_memcpy(&hi,s+2,8);
+        if ((lo|hi)&alpha){
+            if (((lo&hi)&alpha)==alpha){
+                __builtin_memcpy(d,&lo,8);
+                __builtin_memcpy(d+2,&hi,8);
+            } else {
+                mv_app_over_lanes(d,(uint32_t)lo);
+                mv_app_over_lanes(d+1,lo>>32);
+                mv_app_over_lanes(d+2,(uint32_t)hi);
+                mv_app_over_lanes(d+3,hi>>32);
+            }
+        }
+        n-=4; s+=4; d+=4;
+    }
+    for (int i=0;i<n;++i) mv_app_over_lanes(d+i,s[i]);
+}
+
 void
 IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow)
 {
@@ -1291,7 +2061,14 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			/* not scaled at all */
 			const uint32_t *row = (const uint32_t *)(pixels + (size_t)(sy + y - py0) * stride) + sx;
 			if (job->alphaOver) {
-				for (int32_t x = 0; x < sw; x++) mv_store_over(&to[px0 + x], row[x]);
+				/* Only unscaled, non-overlapping rows above another RGB layer. */
+                uintptr_t destAddress = (uintptr_t)(to + px0), srcAddress = (uintptr_t)row;
+                uintptr_t distance = destAddress > srcAddress ? destAddress - srcAddress : srcAddress - destAddress;
+                if (distance >= (size_t)sw * sizeof(uint32_t)) {
+                    mv_app_groups(to + px0, row, sw);
+                } else {
+                    for (int32_t x = 0; x < sw; x++) mv_store_over(&to[px0 + x], row[x]);
+                }
 			} else {
 				memcpy(to + px0, row, (size_t)sw * 4);
 			}
@@ -1783,6 +2560,9 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 			return;
 		}
 	}
+	if (!trackSwapLocked(swapWord(swap, SWAP_ID))) {
+		fStatLost++; IOLockUnlock(fSwapLock); return;
+	}
 	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
 
 	uint8_t resolved[SWAP_SIZE];
@@ -1841,6 +2621,21 @@ IOMobileFramebuffer::presenter(void)
 		IOLockLock(fSwapLock);
 		while (fSwapsWaiting == 0) {
 			uint64_t deadline;
+			if (__atomic_load_n(&gDisplayPipelineOff, __ATOMIC_ACQUIRE)) {
+				unsettled = false;
+				IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
+				continue;
+			}
+			if (swapWaitersLocked()) {
+				IOLockUnlock(fSwapLock);
+				retireNativeWaiters();
+				IOLockLock(fSwapLock);
+				if (fSwapsWaiting == 0 && swapWaitersLocked()) {
+					clock_interval_to_deadline(1, kMillisecondScale, &deadline);
+					IOLockSleepDeadline(fSwapLock, fSwap, deadline, THREAD_UNINT);
+				}
+				continue;
+			}
 
 			if (!unsettled) {
 				IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
@@ -1906,7 +2701,12 @@ IOMobileFramebuffer::presenter(void)
 			lastFrame = mach_absolute_time();
 		}
 		unsettled = gFilter == 2 && !fFilterFrame;
-		/* Release surfaces after copying. The filtered redraw reacquires them by ID. */
+		/*
+		 * The surfaces are let go of as soon as their pixels are in the panel's memory, not when the next frame comes:
+		 * held, they were in use to CoreAnimation, which had no surface to draw the next frame into while that one
+		 * waited for its beat (up to a refresh) -- its swaps came 9.6 ms apart at the median, not 8.3 (3 November,
+		 * touch_lat=1). The filtered frame once they stop (fb_filter=2) takes them again by their IDs.
+		 */
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 			if (surfaces[layer] != NULL) {
 				MiniIOSurfaceDisplayDrop(surfaces[layer]);
@@ -1917,6 +2717,7 @@ IOMobileFramebuffer::presenter(void)
 	}
 }
 
+
 /*
  * The frame on the panel once more, filtered (fb_filter=2): the same layers from the same surfaces where show() put
  * them, nothing else (no turn to wait for, no swap to hand on, nothing counted). Its surfaces were held since.
@@ -1924,6 +2725,9 @@ IOMobileFramebuffer::presenter(void)
 void
 IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
+	DisplayWriterGuard writer;
+
+	if (!writer.active) return;
 	int32_t src[4], dst[4];
 
 	if (!fGraphics) {
@@ -1937,13 +2741,16 @@ IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (!fScaledFrame || (fShadow != NULL && !fShadowValid)) {
 		return;
 	}
+	if (fCopySlots != 3 && gFBCopyVGuard != 0 && fFlipOn && fIntf != NULL && !copyWaitReady()) {
+		return; // leave the current image intact until a boundary can be confirmed
+	}
 	/* Never replace a complete frame with a partial one if a layer was recycled. */
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		if (swapWord(swap, SWAP_SURFACE(layer)) && !surfaces[layer]) return;
 	}
 	fSettling = true;
 	if (fFlipOn) {
-		unsigned draw = 1 - fFlipFront;
+		unsigned draw = copyNext();
 
 		if (fShadow != NULL) {
 			fBase = fShadow;
@@ -1969,7 +2776,7 @@ IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	fVideoAlpha = false;
 	fSettling = false;
-	flipPresent();
+	flipPresent(writer);
 	fStatSettled++;
 }
 
@@ -2003,10 +2810,128 @@ swapFillsPanel(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t width, 
 	    dst[0] == 0 && dst[1] == 0 && (uint32_t) dst[2] == width && (uint32_t) dst[3] == height;
 }
 
+/* Caller holds fSwapLock for the Locked helpers. A ticket is not recycled
+ * until its active flag is clear AND all waiters have returned. */
+bool
+IOMobileFramebuffer::swapWaitersLocked(void)
+{
+    for (unsigned i = 0; i < 8; i++) if (fSwapTickets[i].active && fSwapTickets[i].waiters != 0) return true;
+    return false;
+}
+
+bool
+IOMobileFramebuffer::trackSwapLocked(uint32_t id)
+{
+    for (unsigned i = 0; i < 8; i++) if (fSwapTickets[i].active && fSwapTickets[i].id == id) return false;
+    for (unsigned i = 0; i < 8; i++) {
+        if (!fSwapTickets[i].active && fSwapTickets[i].waiters == 0) {
+            fSwapTickets[i].id = id; fSwapTickets[i].active = true;
+            return true;
+        }
+    }
+    return false; // never evict a frame whose source can still be read
+}
+
+void
+IOMobileFramebuffer::finishSwapLocked(uint32_t id)
+{
+    for (unsigned i = 0; i < 8; i++) {
+        if (fSwapTickets[i].active && fSwapTickets[i].id == id) fSwapTickets[i].active = false;
+    }
+    IOLockWakeup(fSwapLock, fSwapTickets, false);
+}
+
+void
+IOMobileFramebuffer::finishSwap(uint32_t id)
+{
+    IOLockLock(fSwapLock);
+    finishSwapLocked(id);
+    IOLockUnlock(fSwapLock);
+}
+
+IOReturn
+IOMobileFramebuffer::waitForSwap(uint32_t id)
+{
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
+    IOReturn result = kIOReturnSuccess;
+    IOLockLock(fSwapLock);
+    unsigned slot;
+    for (slot = 0; slot < 8; slot++) if (fSwapTickets[slot].active && fSwapTickets[slot].id == id) break;
+    if (slot != 8) {
+        fSwapTickets[slot].waiters++;
+        IOLockWakeup(fSwapLock, fSwap, false);
+        while (fSwapTickets[slot].active) {
+            if (IOLockSleepDeadline(fSwapLock, fSwapTickets, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
+                fSwapTickets[slot].active) {
+                result = kIOReturnTimeout;
+                break;
+            }
+        }
+        fSwapTickets[slot].waiters--;
+    }
+    IOLockUnlock(fSwapLock);
+    return result;
+}
+
+/* Called without fSwapLock while idle. Confirm the submitted address without
+ * reading the native pixels back through the CPU or adding a copy-frame flip.
+ * A timeout leaves the ticket and all scanout holds intact. */
+/* Completion and ownership are separate: a waiter is acknowledged once the
+ * new address is confirmed taken. The current native surface remains held;
+ * nativeRelease still requires a replacement and the two-boundary lifetime.
+ */
+void
+IOMobileFramebuffer::completeLatchedSwap(void)
+{
+    if (!fDisplaySubmittedPending) return;
+    IOLockLock(fSwapLock);
+    finishSwapLocked(fDisplaySubmittedSwap);
+    fDisplaySubmittedPending = false;
+    IOLockUnlock(fSwapLock);
+}
+
+void
+IOMobileFramebuffer::retireNativeWaiters(void)
+{
+    DisplayWriterGuard writer;
+    if (!writer.active) return;
+    IOLockLock(fLock);
+    if (fFlipOn && copyWaitReady()) {
+        completeLatchedSwap();
+        nativeRelease();
+    }
+    IOLockUnlock(fLock);
+}
+
+/* Release queue capacity only after the current frame no longer needs its
+ * source pixels. Object/use-count holds alone did not prevent source changes
+ * observed in the diagnostic. Hardware scanout retirement remains separate. */
+void
+IOMobileFramebuffer::completeCopy(bool native)
+{
+	IOLockLock(fSwapLock);
+	if (!native) finishSwapLocked(swapWord(fSwap[fSwapFirst], SWAP_ID));
+	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+	fSwapsWaiting--;
+	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+	IOLockUnlock(fSwapLock);
+}
+
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
 void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
+	DisplayWriterGuard writer;
+
+	if (!writer.active) {
+		/* No pixel reads or DPU submission. Consume this slot exactly once
+		 * before presenter() drops its surface references and takes the next.
+		 * A skipped frame must never be redrawn by the settle timer. */
+		fFilterFrame = true;
+		completeCopy(false);
+		return;
+	}
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, drawn;
 	uint32_t layers = 0;
@@ -2050,33 +2975,39 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	shown = began;
-	/* its turn has come: the swap after it may be handed over */
-	IOLockLock(fSwapLock);
-	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
-	fSwapsWaiting--;
-	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
-	IOLockUnlock(fSwapLock);
 	IOLockLock(fLock);
 	bool presented = false;
 
 	/* SSPP address and stride belong to the pending flush until the DPU takes it. */
-	if (fFlipOn && !dpuWaitFlushSleeping(gFlipCtl)) {
+	if (fFlipOn && (gFBNative == 2 || fCopySlots != 3) && !copyWaitReady()) {
+		if (gFBCopyVGuard != 0 && fIntf != NULL) {
+			if (fCopyGuardTimeouts <= 3) IOLog("MiniIOMobileFramebuffer: fb_vguard: no confirmed boundary in 40 ms; frame skipped\n");
+			completeCopy(); // skipped frame: no source reads remain
+			IOLockUnlock(fLock);
+			return;
+		}
 		IOLog("MiniIOMobileFramebuffer: fb_flip: the DPU did not take the frame before within 40 ms\n");
 		flipDisable();
 	}
 
 	/* Release old scanout surfaces after the pending flush has had a chance to latch. */
 	if (fFlipOn) {
+		completeLatchedSwap(); // copyWaitReady above confirmed this submission
 		nativeRelease();
 	}
 
-	if (fFlipOn && gFBNative == 2 && swapFillsPanel(swap, surfaces, fPanelWidth, fPanelHeight)) {
+	if (fFlipOn && gFBNative == 2 && fShadow != NULL && fIntf != NULL && gFBCopyVGuard != 0 &&
+	    swapFillsPanel(swap, surfaces, fWidth, fHeight) &&
+	    surfaces[0]->info.pixelFormat == FOURCC('B', 'G', 'R', 'A') && surfaces[0]->info.offset == 0) {
 		uint64_t physical = 0, nativeBytes = 0;
 		uint32_t nativeStride = 0;
 		MiniIOSurface * s = surfaces[0];
 		bool one = MiniIOSurfacePhysical(s, &physical, &nativeBytes, &nativeStride);
+		NativeScalePlan scale;
 		bool fits = one && physical + nativeBytes <= 0xffffffffull &&
-		    (uint64_t) nativeStride * fPanelHeight <= nativeBytes;
+		    (uint64_t) nativeStride * fHeight <= nativeBytes && (uint64_t) nativeStride * fHeight <= s->info.allocSize &&
+		    surfaceHolds(s, fHeight, fWidth) &&
+		    nativeScaleBuild(fWidth, fHeight, fPanelWidth, fPanelHeight, nativeStride, &scale);
 
 		/* (for the summary: how many full-panel frames, and what kept the rest off the direct path) */
 		gNativeAsked++;
@@ -2096,13 +3027,18 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    (unsigned long long) physical, (unsigned long long) nativeBytes,
 			    fits ? "scanning it where it is" : "copied");
 		}
-		if (fits && nativeHold(swapWord(swap, SWAP_SURFACE(0)))) {
+		if (fits && nativeHold(swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_ID))) {
 			nativeInvalidate(s->kpixels, (size_t) nativeBytes);
-			gFlipPipe[POLARIS_DPU_YSTRIDE / 4] = nativeStride;
+			nativeScaleApply(&fNativeScale, gFlipPipe, scale);
 			gFlipPipe[POLARIS_DPU_SRC_ADDR / 4] = (uint32_t) physical;
 			__asm__ volatile ("dsb sy" ::: "memory");
 			gFlipCtl[POLARIS_DPU_FLUSH / 4] = 1;
 			__asm__ volatile ("dsb sy" ::: "memory");
+			fCopySubmittedFrame = fIntf[INTF_FRAME_COUNT / 4];
+			fCopyAwaitFrame = true;
+			fDisplaySubmittedSwap = swapWord(swap, SWAP_ID);
+			fDisplaySubmittedPending = true;
+			fNativeHeldFrame[fNativeHeldCount - 1] = fCopySubmittedFrame;
 			fNativeReading = true;
 			/*
 			 * The flush is taken at the panel's next frame boundary. Waited for here (fb_pace=1), the swap is
@@ -2115,6 +3051,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			presented = true;
 			gNativeHits++;
 			recorded = s;
+			/* Native scanout bypasses drawLayer; publish its surface for wallpaper snapshots too. */
+			gShownSurface = swapWord(swap, SWAP_SURFACE(0));
 			layers = 1;
 			fBase = fShadow != NULL ? fShadow : fFlipBuffer[0];
 			fDirect = false;
@@ -2127,13 +3065,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	if (fFlipOn && !presented) {
-		unsigned draw = 1 - fFlipFront;
+		if (!nativeRestoreShadow()) {
+			completeCopy(); IOLockUnlock(fLock); return;
+		}
+		unsigned draw = copyNext();
 		/* (a frame of the whole display, whatever the display is: it is drawn over the whole panel either way) */
 		bool fills = swapFillsPanel(swap, surfaces, fWidth, fHeight);
 
-		if (gFBNative == 2) {
-			gFlipPipe[POLARIS_DPU_YSTRIDE / 4] = fRowBytes;      /* back to the copy path's own buffers */
-		}
 		if (fShadow != NULL) {
 			if (fills && !fSettling) {
 				/* nothing of the frame before is left showing: drawn where it is scanned, and not copied there */
@@ -2247,8 +3185,22 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	drawEnded = mach_absolute_time();
+	/* A copy replacing a native image must also wait for that replacement
+	 * to latch: only then may the producer reuse the previous native source.
+	 * Pure copy-to-copy frames can complete after their source reads as before.
+	 */
+	bool latchCompletion = presented || (gFBNative == 2 && fNativeReading);
+	completeCopy(latchCompletion);
 	if (!presented) {
-		flipPresent();
+		unsigned beforeFlip = fFlipCount;
+		flipPresent(writer);
+		if (latchCompletion && fFlipCount != beforeFlip) {
+			fDisplaySubmittedSwap = swapWord(swap, SWAP_ID);
+			fDisplaySubmittedPending = true;
+		} else if (latchCompletion) {
+			/* A skipped copy has no future latch to retire this ticket. */
+			finishSwap(swapWord(swap, SWAP_ID));
+		}
 	} else if (!fGraphics) {
 		/* the first picture is on the panel: the kernel's text console must stop drawing over it */
 		fGraphics = true;
@@ -2626,10 +3578,17 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		fOwner->present((const uint8_t *) args->structureInput);
 		return kIOReturnSuccess;
 
-	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */
+	case kFBMethodSwapWait:                         /* source-copy completion or confirmed native retirement */
 		if (gTouchLat) {
 			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
+		}
+		/* The ordinary 20F66 wrapper sends [uint32 swap, uint32 options, 0].
+		 * WithTimeout uses another third-scalar convention; leave that path
+		 * unchanged until its units/options are established, rather than guess.
+		 */
+		if (args->scalarInputCount == 3 && in[1] == 0x80000000ull && in[2] == 0) {
+			return fOwner->waitForSwap((uint32_t) in[0]);
 		}
 		return kIOReturnSuccess;
 	case kFBMethodSwapSignal:
@@ -2640,8 +3599,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 
 	case kFBMethodRequestPowerChange:
 		if (!in || args->scalarInputCount < 1 || in[0] > 1) return kIOReturnBadArgument;
+		/* Restore the DPU before the window server resumes presenting. The
+		 * buttons thread still owns the WLED and touch gate (it turns the
+		 * light on after this call and retries a failed resume). */
+		if (in[0] == 1) (void) hakios_polaris_display_power(1);
 		if (hakios_polaris_backlight_set) hakios_polaris_backlight_set((unsigned)in[0]);
 		return kIOReturnSuccess;
+
 
 	case kFBMethodNotifications:                    /* in: callback (0 = off), its argument, type, 0 */
 		if (args->scalarInputCount < 3 || in[2] >= kFBNotifyTypes) {

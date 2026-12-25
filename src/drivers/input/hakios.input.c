@@ -60,17 +60,14 @@ latency_lines(void)
 static LCK_GRP_DECLARE(touch_lck_grp, "hakios-touch");
 static LCK_MTX_DECLARE(touch_lock, &touch_lck_grp);
 static struct hakios_touch touch_queue[TOUCH_QUEUE];
-static uint32_t touch_head, touch_tail;        /* read from head, add at tail */
+static uint32_t touch_head;
+uint32_t polaris_haptic_input_sequence;
+#define touch_tail polaris_haptic_input_sequence        /* read from head, add at tail */
 
 #include "hakios.touch-gate.h"
 
 static void cancel_exit_hold(void);
 
-/* The native Polaris power worker calls this before blanking and after a
- * verified wake. Its single worker serializes these transitions. Drop queued
- * contact starts/moves so a stale sample cannot wake the newly dark panel.
- * Keep button records and contact lifts to avoid leaving a held input stuck.
- */
 void
 hakios_touch_display_set(unsigned power)
 {
@@ -91,8 +88,12 @@ hakios_touch_display_set(unsigned power)
 		touch_head = head;
 	}
 	lck_mtx_unlock(&touch_lock);
-	if (changed) hakios_tl("touch-gate: display %s; new touches %s\n",
-	    power ? "ON" : "OFF", power ? "enabled after held contacts lift" : "blocked");
+	if (changed) {
+		/* Stop the Polaris touch worker's bus polling while the panel is dark. */
+		hakios_synaptics_display_set(power);
+		hakios_tl("touch-gate: display %s; new touches %s\n",
+		    power ? "ON" : "OFF", power ? "enabled after held contacts lift" : "blocked");
+	}
 }
 
 /*
@@ -128,8 +129,6 @@ static thread_call_t exit_call;
 static uint32_t fingers_down;           /* one bit for each finger a driver says is down */
 static uint64_t exit_deadline;
 
-/* With touch_lock held. A canceled callback may already be waiting for this
- * lock, so the callback must also check the current state and deadline. */
 static void
 cancel_exit_hold(void)
 {
@@ -356,7 +355,6 @@ static const struct cdevsw touch_cdevsw = {
 void
 hakios_input_init(void)
 {
-	extern void hakios_usb_bridge_init(void);
 	int major = cdevsw_add(-1, &touch_cdevsw);
 
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {
@@ -368,11 +366,12 @@ hakios_input_init(void)
 	hakios_goodix_init();
 	hakios_buttons_init();
 	hakios_battery_init();
-	hakios_usb_bridge_init();
 	hakios_ufs_init();
 	hakios_net_init();
 	hakios_adreno_init();
 	hakios_wifi_init();
 	hakios_adsp_init();
 	hakios_mpss_init();
+	extern void hakios_wcn3990_init(void);
+	hakios_wcn3990_init();
 }

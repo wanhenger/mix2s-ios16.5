@@ -1,0 +1,167 @@
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -2043,6 +2043,73 @@
+
+ int sched_allow_rt_smt = 1;
+ bool sched_slow_secondaries = false;
++/* Polaris pairs independent LITTLE CPUs with big CPUs as SMT siblings.
++ * Only the Polaris governor arms this hint, after a quiet display blank.
++ * Do not alter the topology, eligible CPU mask, or real-time queues. */
++bool sched_polaris_standby;
++extern bool hakios_polaris_display_suspended(void);
++
++static inline bool
++polaris_quiet(void)
++{
++	return sched_slow_secondaries && os_atomic_load(&sched_polaris_standby, relaxed) &&
++	       hakios_polaris_display_suspended();
++}
++
++/* Each slot belongs to the CPU's pset lock. choose_processor() keeps
++ * that lock until processor_setrun() has directed the idle wakeup. */
++static bool polaris_dispatch_pending[MAX_CPUS];
++
++static inline bool
++polaris_take_dispatch(processor_t processor)
++{
++	bool *pending = &polaris_dispatch_pending[processor->cpu_id];
++	if (!*pending) {
++		return false;
++	}
++	*pending = false;
++	return processor->state == PROCESSOR_DISPATCHING;
++}
++
++static inline bool
++polaris_background(thread_t thread)
++{
++	return thread->sched_pri < BASEPRI_FOREGROUND && thread->base_pri < BASEPRI_FOREGROUND &&
++	       thread->bound_processor == PROCESSOR_NULL && !thread_no_smt(thread);
++}
++
++/* A real standby dispatch survives a display wake, once. A running
++ * secondary may retain ordinary work only while the hint is still on.
++ * Clutch shares the unbound queue, so check its priority again here. */
++static inline bool
++polaris_little_can_run(processor_t processor, thread_t thread, bool directed)
++{
++	if (!directed && !(processor->state == PROCESSOR_RUNNING && polaris_quiet() && polaris_background(thread))) {
++		return false;
++	}
++	return !SCHED(processor_queue_has_priority)(processor, BASEPRI_FOREGROUND, TRUE);
++}
++
++static inline processor_t
++polaris_idle_little(processor_set_t pset, thread_t thread)
++{
++	if (!polaris_quiet() || !polaris_background(thread) || rt_runq_count(pset)) {
++		return PROCESSOR_NULL;
++	}
++	uint64_t idle = pset->cpu_state_map[PROCESSOR_IDLE] & ~pset->primary_map &
++	    pset->recommended_bitmask & pset->cpu_available_map &
++	    ~(pset->pending_AST_URGENT_cpu_mask | pset->pending_AST_PREEMPT_cpu_mask);
++	for (int cpu = lsb_first(idle); cpu >= 0; cpu = lsb_next(idle, cpu)) {
++		processor_t p = processor_array[cpu];
++		processor_t primary = p->processor_primary;
++		if (primary != p && primary->current_pri < BASEPRI_RTQUEUES &&
++		    !processor_active_thread_no_smt(primary) &&
++		    !SCHED(processor_queue_has_priority)(p, BASEPRI_FOREGROUND, TRUE)) {
++			return p;
++		}
++	}
++	return PROCESSOR_NULL;
++}
+ int sched_avoid_cpu0 = SCHED_AVOID_CPU0;
+ int sched_allow_rt_steal = 1;
+ int sched_backup_cpu_timeout_count = 5; /* The maximum number of 10us delays to wait before using a backup cpu */
+@@ -2128,6 +2195,9 @@
+ 		for (int cpuid = lsb_first(running_secondaries); cpuid >= 0; cpuid = lsb_next(running_secondaries, cpuid)) {
+ 			processor_t sprocessor = processor_array[cpuid];
+
++			if (sprocessor->current_pri < BASEPRI_FOREGROUND && polaris_quiet()) {
++				continue;
++			}
+ 			if (sprocessor->current_pri < BASEPRI_RTQUEUES && sprocessor->current_pri > highest &&
+ 			    sprocessor->current_pri > MINPRI) {
+ 				highest = sprocessor->current_pri;
+@@ -2525,6 +2595,11 @@
+ 		sched_ipi_type_t next_rt_ipi_type = SCHED_IPI_NONE;
+
+ 		assert(processor->state != PROCESSOR_OFF_LINE);
++
++		/* Consume before the RT and bound paths, even if they win this wakeup. */
++		bool polaris_directed = polaris_take_dispatch(processor);
++		processor_t polaris_redirect = PROCESSOR_NULL;
++		sched_ipi_type_t polaris_ipi = SCHED_IPI_NONE;
+
+ 		/*
+ 		 * Bound threads are dispatched to a processor without going through
+@@ -2581,8 +2656,15 @@
+ 				 * we should look for work only under the same conditions that choose_processor()
+ 				 * would have assigned work, which is when all primary processors have been assigned work.
+ 				 */
+-				if ((pset->recommended_bitmask & pset->primary_map & pset->cpu_state_map[PROCESSOR_IDLE]) != 0) {
+-					/* There are idle primaries */
++				cpumap_t idle_primaries = pset->recommended_bitmask & pset->primary_map &
++				    pset->cpu_state_map[PROCESSOR_IDLE];
++				if (idle_primaries && !polaris_little_can_run(processor, thread, polaris_directed)) {
++					/* Higher-priority work arrived on the shared queue after our
++					 * directed wakeup. Hand the wakeup to a primary before idling. */
++					if (polaris_directed) {
++						polaris_redirect = processor_array[lsb_first(idle_primaries)];
++						polaris_ipi = sched_ipi_action(polaris_redirect, THREAD_NULL, SCHED_IPI_EVENT_REBALANCE);
++					}
+ 					idle_reason = 3;
+ 					goto idle;
+ 				}
+@@ -2616,7 +2698,8 @@
+ 		bool needs_smt_rebalance = !is_yielding && thread->sched_pri < BASEPRI_RTQUEUES && processor->processor_primary != processor;
+ 		if (needs_smt_rebalance && sched_slow_secondaries) {
+ 			/* (a slower core of its own: worth leaving only for a faster one that is idle) */
+-			needs_smt_rebalance = (pset->recommended_bitmask & pset->primary_map & pset->cpu_state_map[PROCESSOR_IDLE]) != 0;
++			needs_smt_rebalance = (!polaris_quiet() || !polaris_background(thread)) &&
++			    (pset->recommended_bitmask & pset->primary_map & pset->cpu_state_map[PROCESSOR_IDLE]) != 0;
+ 		}
+
+ 		bool affinity_mismatch   = thread->affinity_set != AFFINITY_SET_NULL && thread->affinity_set->aset_pset != pset;
+@@ -2948,6 +3031,9 @@
+
+ 		/* Invoked with pset locked, returns with pset unlocked */
+ 		SCHED(processor_balance)(processor, pset);
++		if (polaris_redirect) {
++			sched_ipi_perform(polaris_redirect, polaris_ipi);
++		}
+
+ 		new_thread = processor->idle_thread;
+ 	} while (new_thread == THREAD_NULL);
+@@ -3365,6 +3451,7 @@
+
+ 				processor_state_update_idle(active_processor);
+ 				active_processor->deadline = RT_DEADLINE_NONE;
++				polaris_dispatch_pending[active_processor->cpu_id] = false;
+ 				pset_update_processor_state(pset, active_processor, PROCESSOR_IDLE);
+ 				bit_clear(pset->pending_deferred_AST_cpu_mask, active_processor->cpu_id);
+ 				machine_signal_idle_cancel(active_processor);
+@@ -5069,6 +5156,13 @@
+ 	processor_set_t nset;
+
+ 	assert(thread->sched_pri <= MAXPRI);
++
++	/* Choose before folding a secondary hint back onto its primary. */
++	processor_t little = polaris_idle_little(pset, thread);
++	if (little != PROCESSOR_NULL) {
++		polaris_dispatch_pending[little->cpu_id] = true;
++		return little;
++	}
+
+ 	/*
+ 	 * Prefer the hinted processor, when appropriate.
+@@ -5865,6 +5959,7 @@
+ 	 */
+
+ 	if (processor->current_pri < BASEPRI_RTQUEUES &&
+-	    processor->processor_primary != processor) {
++	    processor->processor_primary != processor &&
++	    (!polaris_quiet() || !polaris_background(thread))) {
+ 		return check_reason | AST_PREEMPT;
+ 	}

@@ -4,11 +4,22 @@
 
 > **刷机前请先备份。** 首次安装或转换分区布局会清空 Android、其他系统及原有 iOS 数据。GitHub 的 **Download ZIP** 只提供本页列出的源码和组件，无法直接刷入手机。
 
-## 蜂窝数据和个人热点
+## 修复与可用功能
 
-`net004` 已在一台 MIX 2S 上验证归属网 LTE 数据、普通 Wi-Fi 和个人热点。一台设备通过 2.4 GHz WPA2 热点获得了 IP 地址，手机收到了该设备的 IPv4 回包。热点与普通 Wi-Fi 轮流使用，数据和热点默认关闭。
+以下功能已在同一台 MIX 2S 上分阶段实测。**源码更新至 `trc02`，预编译组件和完整线刷包仍为 `set24d`。**
 
-本次发布包含[网络源码、接入说明和离线测试](src/devices/polaris/network/)。已有 `set24d` 完整包及预编译组件保持原版，未包含这次网络更新。
+| 功能 | 修复与实测结果 |
+| --- | --- |
+| 手电筒 | 修复调亮度无效和偶尔不亮的问题。控制中心四档亮度可调，连续开关正常。 |
+| 锁屏与壁纸 | 可设置数字密码、解锁和保存照片壁纸。修复锁屏时钟和小组件显示异常。 |
+| 桌面与输入 | 修正键盘和控制中心布局。数字与符号切换、桌面图标拖动和大小调整可用。 |
+| 分享与相册 | 修复分享面板空白和无法复制粘贴的问题。系统相机预览、截图和相册可用。 |
+| 充电与待机 | 修复插线后偶尔不充电、充电图标更新慢和熄屏后持续高负载的问题。关闭白色呼吸灯。 |
+| 屏幕与传感器 | 自动亮度、自动旋转、指南针、自动熄屏和按键唤醒可用。 |
+| Wi-Fi 与蓝牙 | 修复 Wi-Fi 开关和蓝牙设备名称显示异常。Wi-Fi 可联网，重启后首次解锁可自动重连。 |
+| 蜂窝数据与热点 | 归属网 LTE 数据可用，个人热点已测试一台设备接入。热点和普通 Wi-Fi 需切换使用，蜂窝数据与热点默认关闭。 |
+
+锁屏密码仅提供软件锁屏，不加密数据分区。通话、短信和整机续航改善尚未验证。
 
 ## 仓库内容
 
@@ -18,10 +29,10 @@
 | [userland](userland/) | 按 `/polaris` 目录结构存放的 19 个用户态组件，包括相机、显示、亮度、传感器、无线网络和存储组件 |
 | [src/cam](src/cam/) | 相机采集、软件 ISP、预览、拍照、H.264 视频和音频处理 |
 | [src/devices/polaris/drivers](src/devices/polaris/drivers/) | 相机、闪光灯、触摸、按键与背光驱动 |
-| [src/devices/polaris/network](src/devices/polaris/network/) | `net004` 蜂窝数据、Wi-Fi 与个人热点驱动、设置页面、网络服务和回归测试 |
+| [src/devices/polaris/network](src/devices/polaris/network/) | 蜂窝数据、Wi-Fi 与个人热点驱动、设置页面、网络服务和回归测试 |
 | [src/drivers](src/drivers/) · [src/xnu](src/xnu/) | 电源、输入、存储、Wi-Fi、音频和显示相关内核源码 |
 | [src/hakios-metal](src/hakios-metal/) | Adreno 图形渲染、计算、纹理和命令提交代码 |
-| [src/userland/src](src/userland/src/) · [src/xnuloader](src/xnuloader/) | 系统设置、传感器、文件服务、无线通信及引导程序源码 |
+| [src/userland](src/userland/) · [src/xnuloader](src/xnuloader/) | 锁屏、壁纸、分享、系统设置、传感器、充电显示及引导程序源码 |
 | [scripts](scripts/) | Windows 安装脚本、设备检查工具和[完整包清单](scripts/manifest.json) |
 
 这是针对 `polaris` 的组件和源码选集。构建完整系统还需要上游工程、对应工具链、设备固件和自行取得的系统文件。仓库没有打包 Apple IPSW、系统分区、个性化启动镜像或完整线刷包。上游对 Adreno 630 初始化表的组合授权仍有保留，因此这里也未分发合并内核。
@@ -58,6 +69,8 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\HakiOS-MIX2S-20261224-Full.zip
 ## 开发与来源
 
 上游基线为 [Luoxueowo/hakios-xnu-kernel](https://github.com/Luoxueowo/hakios-xnu-kernel/tree/07d583c71859fe07caa384254e8105dc495b8998)，内核基于 `xnu-8796.121.2`。
+
+[壁纸与分享补丁](src/userland/wallpaper-sharing.patch)适用于上游工程根目录，[待机调度补丁](src/xnu/polaris-standby-sched.patch)适用于 XNU 源码根目录。配套源码位于 `src/`，离线测试见[设备测试](src/devices/polaris/tests/)、[网络测试](src/devices/polaris/network/tests/)和[界面测试](src/userland/tests/)。
 
 在装有 Bash、Python 3、Clang 和 LLD 的 Linux 环境中，可用占位设备树检查引导程序能否编译。该命令生成的文件仅供编译检查，无法引导 iOS。
 

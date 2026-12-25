@@ -1,8 +1,8 @@
 /* MIX 2S: PMI8998 SPMI slave 3, FLASH_V2 peripheral d300, channels 0/1.
  * Wiring/current from this handset's DT and OEM torch register readback.
  * Register layout: MiCode dipper-p-oss 760a09a, leds-qpnp-flash-v2.c.
- * Torch: 75 mA per LED (OEM default), both LEDs; flash pulse: 200 mA
- * per LED, hardware safety timer <=200 ms. No charger/rail changes.
+ * Torch: up to 75 mA per LED (OEM default), both LEDs; flash pulse: 500 mA
+ * per LED, hardware safety timer <=400 ms. No charger/rail changes.
  * torch=1 reads only; =2 tests torch briefly; =3 serves Darwin; =4 tests flash.
  */
 #include <kern/clock.h>
@@ -192,11 +192,21 @@ wait_done(vm_offset_t channel)
 	       (status & STATUS_FAILURE) ? "the transfer failed" : (status & STATUS_DROPPED) ? DROPPED : NULL;
 }
 
-/*
- * `count' (1 to 8) registers from `reg' on; NULL, or what went wrong. A transfer the arbiter drops
- * now and then (the buttons' driver sees one in a thousand or so, from whatever else is on the bus)
- * is asked for again, twice at most.
- */
+/* The arbiter can drop a burst of transfers (observed on EN_LED_CTRL).
+ * Back off outside the shared lock, at most 3175 us total. Only DROPPED
+ * guarantees that a write did not land. Never replay other failures. */
+static bool
+retry_dropped(const char *problem, unsigned attempt, uint8_t reg)
+{
+	if (problem == NULL) {
+		if (attempt >= 3) note("SPMI %#x recovered after %u drops", reg, attempt);
+		return false;
+	}
+	if (strcmp(problem, DROPPED) != 0 || attempt >= 7) return false;
+	spin_us(25u << attempt);
+	return true;
+}
+
 static const char *spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t count);
 
 static const char *
@@ -204,10 +214,9 @@ spmi_read(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t coun
 {
 	const char *problem = NULL;
 
-	for (int tries = 0; tries < 3; tries++) {
-		if ((problem = spmi_read_once(p, reg, bytes, count)) == NULL || strcmp(problem, DROPPED) != 0) {
-			break;
-		}
+	for (unsigned attempt = 0; ; attempt++) {
+		problem = spmi_read_once(p, reg, bytes, count);
+		if (!retry_dropped(problem, attempt, reg)) break;
 	}
 	return problem;
 }
@@ -252,7 +261,7 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
 #define FLASH_SAFETY_TIMER0     0x40            /* [7] on */
 #define FLASH_ITARGET0          0x43            /* [6:0]: (code + 1) x the resolution */
 #define FLASH_MODULE_EN         0x46            /* [7] */
-#define FLASH_IRESOLUTION       0x47            /* a bit per channel: 0 12.5 mA, 1 5 mA */
+#define FLASH_IRESOLUTION       0x47            /* two bits per channel: 0 12.5 mA, 3 5 mA */
 #define FLASH_STROBE_CTRL0      0x49            /* [6:4] hardware strobe's kind, [2] hardware strobe */
 #define FLASH_EN_LED_CTRL       0x4c            /* a bit per channel */
 #define FLASH_OTST2_CFG1        0x78
@@ -263,7 +272,7 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
 
 #define ANDROID_TORCH_MA        75              /* led:torch_0 while Android's flashlight is on */
 #define IRES_UA                 12500           /* its resolution ("qcom,ires-ua") */
-#define ANDROID_ITARGET         5               /* round(125000 / 12500) - 1: the most ever written */
+#define ANDROID_ITARGET         5               /* 75000 / 12500 - 1: maximum torch code */
 #define HOTTEST_BATTERY_C       45
 
 static const uint8_t writable_regs[] = {
@@ -303,15 +312,13 @@ put(uint8_t reg, uint8_t value)
 		give_up("the arbiter's channel is no longer the flash module's");
 		return false;
 	}
-	for (int tries = 0; tries < 3; tries++) {
+	for (unsigned attempt = 0; ; attempt++) {
 		lock();
 		wr(flash.write + CHANNEL_WDATA0, value);
 		wr(flash.write + CHANNEL_COMMAND, COMMAND_WRITE | (uint32_t)reg << 4);
 		problem = wait_done(flash.write);
 		unlock();
-		if (problem == NULL || strcmp(problem, DROPPED) != 0) {
-			break;          /* (a dropped write has not been made: asked for again, then read back) */
-		}
+		if (!retry_dropped(problem, attempt, reg)) break;
 	}
 	if (problem != NULL || (problem = spmi_read(&flash, reg, &back, 1)) != NULL) {
 		say("torch: %#04x <- %#04x: %s\n", reg, value, problem);
@@ -439,17 +446,19 @@ static bool configure(void) {
 static bool set_light(uint32_t code, unsigned duration) {
     const char *why = trouble();
     if (why) { note("not lit: %s", why); return false; }
-    if (!configure() || !put_bits(FLASH_IRESOLUTION, 0x0f, 0)) return false;
+    bool changing = lit && !duration;
+    if (changing) {
+        /* Replay the OEM enable sequence without clearing and rewriting
+         * both timers or resetting current to zero. Keep lit set for
+         * forced shutdown if any write or readback fails halfway through. */
+        if (!put_bits(FLASH_EN_LED_CTRL, 3, 0) ||
+            !put_bits(FLASH_MODULE_EN, 0x80, 0)) return false;
+    } else if (!configure() || !put_bits(FLASH_IRESOLUTION, 0x0f, 0)) return false;
     for (unsigned n=0;n<2;n++)
         if (!put_bits(FLASH_ITARGET0+n, 0x7f, code) ||
-            !put(FLASH_SAFETY_TIMER0+n, duration ? 0x80 | ((duration+9)/10-1) : 0x13)) return false;
+            (!changing && !put(FLASH_SAFETY_TIMER0+n, duration ? 0x80 | ((duration+9)/10-1) : 0x13))) return false;
     lit = true;
     return put_bits(FLASH_MODULE_EN, 0x80, 0x80) && put_bits(FLASH_EN_LED_CTRL, 3, 3);
-}
-static bool light(uint32_t permille) {
-    uint32_t code = (75*permille + 6250)/12500;
-    code = code ? code-1 : 0;
-    return set_light(code>5?5:code, 0);
 }
 static bool dark(void) {
     forcing=true;
@@ -461,6 +470,18 @@ static bool dark(void) {
     }
     forcing=false; lit=lit&&!ok;
     return ok;
+}
+
+static uint32_t torch_code(uint32_t permille) {
+    uint32_t steps = (ANDROID_TORCH_MA * permille + IRES_UA / 2) / IRES_UA;
+    return steps ? MIN(steps - 1, ANDROID_ITARGET) : 0;
+}
+
+static bool set_torch(uint32_t previous, uint32_t next) {
+    if (!next) return dark();
+    uint32_t code = torch_code(next);
+    if (previous && torch_code(previous) == code) return true;
+    return set_light(code, 0);
 }
 /* Flash strobe: 500 mA per LED (code 39: 40 * 12.5 mA, half of OEM 1000 mA max),
  * protected by PMI8998 hardware safety timer <= 400 ms. */
@@ -622,7 +643,7 @@ serve(void)
 			want = 0;
 		}
 		if (want != applied) {
-			if (want == 0 ? dark() : light(want)) {
+			if (set_torch(applied, want)) {
 				if (applied == 0) {
 					since = now;
 					times++;
@@ -630,7 +651,8 @@ serve(void)
 				if (want == 0) {
 					note("off (Darwin asked for 0)");
 				} else {
-					note("ON (Darwin asked for %u of 1000; the battery %d C)", wanted, hakios_battery_temperature());
+					note("ON (Darwin asked for %u of 1000; the battery %d C; ITARGET %u x2)",
+					    want, hakios_battery_temperature(), torch_code(want));
 				}
 				applied = want;
 				shown = want;
@@ -736,7 +758,7 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 		secs = secs < 1 ? 1 : secs > max_secs ? max_secs : secs;
 		say("torch: the light ON at Android's %u mA (ITARGET %u, 12.5 mA steps) for %u s\n", ANDROID_TORCH_MA, ANDROID_ITARGET,
 		    secs);
-		if (light(1000)) {
+		if (set_torch(0, 1000)) {
 			uint8_t rt = 0, s1 = 0, s2 = 0;
 
 			wait_ms(50);
@@ -757,7 +779,7 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			show_registers();
 		} else if (lit) {
-			/* light() failed after it may have enabled the channel: switch it off again */
+			/* Enabling may have succeeded before a readback failed. */
 			(void)dark();
 		}
 	} else {

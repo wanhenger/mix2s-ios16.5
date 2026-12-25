@@ -38,7 +38,8 @@ struct hakios_touch {
 #ifdef KERNEL
 /* For drivers; not from interrupt context. */
 void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
-void hakios_touch_display_set(unsigned power); /* native display worker: gate off-screen touches; buttons remain live */
+void hakios_touch_display_set(unsigned power);
+void hakios_synaptics_display_set(unsigned power); /* Polaris: stop touch polling while the display is dark */
 void hakios_cpufreq_touch(void);       /* optional cpufreq_touch=1: short boost, under the governor's thermal ceiling */
 void hakios_input_init(void);
 void hakios_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */

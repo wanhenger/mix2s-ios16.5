@@ -1138,6 +1138,8 @@ struct kernel_message_buffer {
 #define LOADER_BATTERY_VOLTAGE_VALID    (1u << 3)
 #define LOADER_BATTERY_CHARGING         (1u << 4)
 #define LOADER_BATTERY_SOC_ESTIMATED    (1u << 5)
+#define LOADER_BATTERY_PRESENCE_UNKNOWN (1u << 6)
+#define LOADER_BATTERY_CABLE_UNKNOWN    (1u << 7)
 
 struct loader_battery {
 	uint64_t magic;
@@ -1151,7 +1153,7 @@ struct loader_battery {
 	uint32_t charger_action;
 	uint32_t polls;
 	uint32_t failures;
-	uint32_t reserved;
+	uint32_t reserved;  /* Polaris only: 0 unavailable, otherwise 1 + raw Gen3 MSOC (0..255) */
 };
 
 /*
@@ -1322,6 +1324,8 @@ charger_negotiate(void)
 	    (uint64_t)charger_pmic_info[0], s, apsd);
 }
 
+#include "polaris_charge_recovery.h"
+
 /* Polaris's native action enum (revision 0x10007). No current/voltage
  * override is used: START runs ChargerLib_InitializeCharging, including its
  * port detection, AICL and the configured battery/JEITA limits. */
@@ -1330,6 +1334,7 @@ charger_action(uint32_t action, const struct qcom_battery_status *status, int pl
 {
 	efi_status result;
 	uint32_t requested = action;
+	int recover = charger_recovery_needed(action, status, plugged);
 
 	if (!charger_manage || QCOM_CHARGER->revision != 0x10007) return;
 	if (!plugged) {
@@ -1366,7 +1371,7 @@ charger_action(uint32_t action, const struct qcom_battery_status *status, int pl
 				if (charger_port_type >= 0 && was_wall != now_wall) charger_active = 0;
 			}
 		}
-		requested = (!charger_active || action == 1) ? 1 : 0;
+		requested = (!charger_active || action == 1 || recover) ? 1 : 0;
 	} else if (action != 2 && action != 6) {
 		/* Thermal waits/shutdown actions can block or reset a live kernel.
 		 * Disable charging instead; never turn an error into START. */
@@ -1527,6 +1532,36 @@ static void put_char(char c);
 
 #include "polaris_typec_host.h"
 
+/*
+ * Polaris DT: PMI8998 SID 2, qcom,fg-gen3 / fg-batt-soc@4000.
+ * MiCode polaris-o-oss, drivers/power/supply/qcom/{fg-reg.h,qpnp-fg-gen3.c}:
+ * verify the peripheral and SOC algorithm, then read the monotonic SOC
+ * and its copy. Read-only SPMI observer, on the serialized charger path.
+ * Keep 0 and 255 distinct from a missing sample. XNU does the conversion.
+ */
+static uint32_t
+polaris_gauge_sample(void)
+{
+	if (PLAT != &platform_polaris) return 0;
+	int channel = charge_trace_channel(2, 0x40);
+	if (channel < 0 || charge_trace_read(channel, 0x05) != 0x10) return 0;
+	int enabled = charge_trace_read(channel, 0x46);
+	if (enabled < 0 || !(enabled & 0x80)) return 0;
+	for (unsigned attempt = 0; attempt < 5; attempt++) {
+		int raw = charge_trace_read(channel, 0x09);
+		if (raw < 0) return 0;
+		int shadow = charge_trace_read(channel, 0x0a);
+		if (shadow < 0) return 0;
+		if (raw == shadow) return (uint32_t)raw + 1;
+	}
+	return 0;
+}
+
+#include "polaris_charge_full.h"
+
+#include "polaris_led_off.h"
+#include "polaris_led_filter.h"
+
 /* charge=1 completes firmware actions; otherwise this remains a status query. */
 static void
 charger_poll(void)
@@ -1534,6 +1569,7 @@ charger_poll(void)
 	struct qcom_battery_status status;
 	uint32_t action = 0xffffffffu, flags = 0, voltage = 0;
 	uint8_t present = 0, plugged = 0;
+	int battery_known = 0, cable_known = 0;
 	efi_status s;
 
 	if (!charger_enabled) {
@@ -1541,13 +1577,16 @@ charger_poll(void)
 	}
 	memset(&status, 0, sizeof(status));
 	status.state_of_charge = -1;
+	charger_full_phase = charger_full_health = -1;
 
 	charger_shared.sequence++;
 	__asm__ volatile ("dmb ish" ::: "memory");
 	if (CHARGER_EX != NULL) {
 		s = CHARGER_EX->get_battery_presence(&present);
+		battery_known = !EFI_ERROR(s);
 		if (!EFI_ERROR(s) && present) flags |= LOADER_BATTERY_PRESENT;
 		s = CHARGER_EX->get_charger_presence(&plugged);
+		cable_known = !EFI_ERROR(s);
 		if (!EFI_ERROR(s) && plugged) flags |= LOADER_BATTERY_CHARGER_PRESENT;
 		s = CHARGER_EX->get_battery_voltage(&voltage);
 		if (!EFI_ERROR(s) && voltage >= 2500 && voltage <= 5000) {
@@ -1555,11 +1594,24 @@ charger_poll(void)
 			charger_shared.voltage_mv = (int32_t)voltage;
 		}
 	}
+	/* ChargerEx can lag a newly attached cable. Require independent
+	 * physical VBUS/sink evidence before using its positive fallback. */
+	if ((!cable_known || !plugged) && charger_cable_confirm()) {
+		plugged = 1;
+		cable_known = 1;
+		flags |= LOADER_BATTERY_CHARGER_PRESENT;
+		print("charge-recovery: cable confirmed by USBIN/CC\n");
+	}
 	if (QCOM_CHARGER != NULL) {
 		s = QCOM_CHARGER->get_charging_action(&action, &status, 0);
 		if (!EFI_ERROR(s)) {
-			charger_action(action, &status, plugged && present);
-			charger_typec_host_poll(&status, plugged && present && (action == 0 || action == 1 || action == 3));
+			charger_full_observe();
+			/* Failed presence outputs are undefined. Unknown is neither
+			 * permission to start nor a confirmed detach. */
+			if (battery_known && cable_known) {
+				charger_action(action, &status, plugged && present);
+				charger_typec_host_poll(&status, plugged && present && (action == 0 || action == 1 || action == 3));
+			} else charger_recovery_streak = 0;
 			charger_shared.charger_action = action;
 			if (status.battery_voltage_mv >= 2500 && status.battery_voltage_mv <= 5000) {
 				charger_shared.voltage_mv = status.battery_voltage_mv;
@@ -1570,20 +1622,31 @@ charger_poll(void)
 			if (status.state_of_charge >= 0 && status.state_of_charge <= 100) {
 				charger_shared.soc_percent = status.state_of_charge;
 				flags |= LOADER_BATTERY_VALID;
+				/* Some actions return success before populating BattStsInfo.
+				 * Never publish the zero-initialized buffer as telemetry. */
+				charger_shared.current_ma = status.charge_current_ma;
+				charger_shared.temperature_c = status.battery_temperature_c;
 			}
-			charger_shared.current_ma = status.charge_current_ma;
-			charger_shared.temperature_c = status.battery_temperature_c;
-		}
+		} else charger_recovery_streak = 0;
 	}
-	/* A failed/unready gauge must not switch the displayed SOC to terminal
-	 * voltage: load, cable changes and reboot would then cause large jumps.
-	 * Without VALID, XNU keeps its last successful reading and retries. */
+	/* Do not feed the independent reading into firmware policy, its VALID
+	 * bit or its failure counter. Never substitute terminal voltage for SOC. */
+	charger_shared.reserved = cable_known && (flags & LOADER_BATTERY_PRESENT) ?
+	    polaris_gauge_sample() : 0;
 	/* Qualcomm's fuel gauge uses negative current for charge. Cable presence
 	 * alone also holds while inhibited, full, or discharging under load. */
 	if ((flags & LOADER_BATTERY_VALID) && plugged && present &&
 	    charger_shared.current_ma < 0 && charger_shared.soc_percent < 100) {
 		flags |= LOADER_BATTERY_CHARGING;
 	}
+	/* An EFI error leaves the corresponding presence bit clear, just like
+	 * a real removal. Publish the distinction only for XNU. The firmware
+	 * actions above still see the original presence replies. */
+	if (PLAT == &platform_polaris) {
+		if (!battery_known) flags |= LOADER_BATTERY_PRESENCE_UNKNOWN;
+		if (!cable_known) flags |= LOADER_BATTERY_CABLE_UNKNOWN;
+	}
+	flags |= charger_full_flags(flags);
 	charger_shared.flags = flags;
 	charger_shared.polls++;
 	if (!(flags & LOADER_BATTERY_VALID)) charger_shared.failures++;
@@ -1591,6 +1654,26 @@ charger_poll(void)
 	charger_shared.sequence++;
 	clean_dcache((uint64_t)(uintptr_t)&charger_shared,
 	    (uint64_t)(uintptr_t)&charger_shared + sizeof(charger_shared));
+	if (PLAT == &platform_polaris && charger_shared.polls <= 4) {
+		if (charger_shared.reserved)
+			print("charge-fg: poll=%d raw=%d\n", (uint64_t)charger_shared.polls,
+			    (uint64_t)charger_shared.reserved - 1);
+		else
+			print("charge-fg: poll=%d unavailable\n", (uint64_t)charger_shared.polls);
+	}
+	/* Log state edges for the entire run, after the boot log window. */
+	static int old_phase = -2, old_full = -1, old_cable = -1;
+	int phase = charger_full_phase < 0 ? -1 : charger_full_phase & 7;
+	int full = (flags & LOADER_BATTERY_FULL) != 0;
+	int cable = (flags & LOADER_BATTERY_CHARGER_PRESENT) != 0;
+	if (phase != old_phase || full != old_full || cable != old_cable)
+		print("charge-done: poll=%d phase=%d health=%x full=%d cable=%d fw=%d raw=%d\n",
+		    (uint64_t)charger_shared.polls, (uint64_t)(int64_t)phase,
+		    (uint64_t)(int64_t)charger_full_health, (uint64_t)full, (uint64_t)cable,
+		    (uint64_t)(int64_t)status.state_of_charge, (uint64_t)charger_shared.reserved);
+	old_phase = phase; old_full = full; old_cable = cable;
+	polaris_led_filter_report();
+	polaris_led_off();
 	if (charger_manage && charger_trace_enabled) charger_trace();
 	if (charger_manage && (charger_shared.polls <= 4 || charger_shared.polls % 12 == 0))
 		print("charge: poll=%d flags=%x SOC=%d V=%d Iraw=%s%d T=%d action=%d active=%d port=%d\n",
@@ -2835,6 +2918,7 @@ charger_start(void)
 	}
 	ex_status = BS->locate_protocol(&charger_ex_guid, NULL, (void **)&CHARGER_EX);
 	qcom_status = BS->locate_protocol(&qcom_charger_guid, NULL, (void **)&QCOM_CHARGER);
+	polaris_led_filter_start();
 	if (charger_manage) {
 		efi_status schg = BS->locate_protocol(&schg_guid, NULL, (void **)&PMIC_SCHG);
 		if (EFI_ERROR(schg) || PMIC_SCHG == NULL || PMIC_SCHG->revision != 0x1000b ||

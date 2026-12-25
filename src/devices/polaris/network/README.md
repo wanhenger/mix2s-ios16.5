@@ -1,6 +1,6 @@
 # MIX 2S 蜂窝数据与个人热点
 
-`net004` 适用于 `polaris` 和 iOS 16.5（20F66）。本目录收录网络相关源码和主机测试。仓库根目录的预编译组件与完整包说明仍对应 `set24d`。要在手机上使用新功能，需要将这里的驱动和用户态组件一起集成到匹配的 HakiOS 工程。
+本目录收录 `net004` 的蜂窝数据与个人热点源码，以及 `wsp02` 的 Wi-Fi 发送队列优化，适用于 `polaris` 和 iOS 16.5（20F66）。仓库根目录的预编译组件与完整包说明仍对应 `set24d`。要在手机上使用新功能，需要将这里的驱动和用户态组件一起集成到匹配的 HakiOS 工程。
 
 ## 使用与限制
 
@@ -19,7 +19,7 @@
 | [drivers/wifi](drivers/wifi/) | 串行处理 Wi-Fi 客户端和热点之间的模式切换，维护连接与断开状态。 |
 | [ath10k](ath10k/) · [build-ap.py](build-ap.py) | 将热点广播、WPA2 握手和数据收发接入 WCN3990 驱动，并在撤钥超时后清理旧引用。 |
 | [userland](userland/) · [LaunchDaemons](LaunchDaemons/) | 设置页通过本地套接字请求 `mobile-netd` 操作开关。服务检查调用方，并通过 IPConfiguration 配置 `en1`。 |
-| [tests](tests/) | 在主机上回放数据会话、IPA、DHCP、开关、热点模式切换及转发场景。 |
+| [tests](tests/) | 在主机上回放数据会话、IPA、DHCP、Wi-Fi 队列拥塞、热点模式切换及转发场景。 |
 
 初始化 IPA 时，驱动从发出请求起计算 30 秒超时，并只读映射经过范围检查的共享过滤表。`mobile-dhcp.m` 使用 MIG 回复端口请求 DHCP。排查时可以分别检查 `en1` 配置、热点租约和 IPv4 回包。客户端通过认证仅表示无线连接已建立。
 

@@ -2,3 +2,6 @@
 * -text
 /payloads/*.efi binary
 /userland/** binary
+# Unified diff context adds a space before the original indentation.
+/src/xnu/polaris-standby-sched.patch whitespace=-space-before-tab
+/src/userland/wallpaper-sharing.patch whitespace=-space-before-tab

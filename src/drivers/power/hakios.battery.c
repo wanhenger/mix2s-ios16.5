@@ -30,6 +30,9 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define LOADER_BATTERY_VOLTAGE_VALID    (1u << 3)
 #define LOADER_BATTERY_CHARGING         (1u << 4)
 #define LOADER_BATTERY_SOC_ESTIMATED    (1u << 5)
+#define LOADER_BATTERY_PRESENCE_UNKNOWN (1u << 6)
+#define LOADER_BATTERY_CABLE_UNKNOWN    (1u << 7)
+#define LOADER_BATTERY_FULL (1u << 8)
 #define LOADER_PAGE_SIZE                0x4000UL
 
 struct loader_battery {
@@ -45,7 +48,13 @@ static volatile struct loader_battery *shared_battery;
 static int battery_soc_percent = -1, battery_voltage_mv = -1, battery_current_ma;
 static int battery_temperature_c = -273, battery_present, battery_charger_present;
 static int battery_charging, battery_soc_estimated, battery_charger_action = -1;
-static uint64_t battery_updates, battery_failures;
+static uint64_t battery_updates, battery_failures, battery_stale_reads;
+static int battery_poll_error, battery_misses;
+static int battery_fg_raw = -1, battery_fw_soc = -1, battery_from_gauge, battery_telemetry_valid;
+static int battery_presence_unknown, battery_cable_unknown;
+static uint64_t battery_presence_errors;
+static uint32_t battery_last_poll;
+static bool battery_have_poll;
 static int battery_full_uah, battery_design_uah, battery_cycles, battery_source_dsp;
 
 extern void HakiosBatteryReport(const void *state, unsigned size);
@@ -68,7 +77,9 @@ hakios_battery_guard(int * soc, int * present, int * charger)
 {
 	*soc = battery_soc_percent;
 	*present = battery_present;
-	*charger = battery_charger_present;
+	/* A retained cable indication may not suppress low-battery protection
+	 * if the last presence query failed while the pack was discharging. */
+	*charger = battery_charger_present && (!battery_cable_unknown || battery_charging);
 	return battery_soc_percent >= 0 && battery_soc_percent <= 100 && battery_present;
 }
 
@@ -91,6 +102,30 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc_estimated, CTLFLAG_RD | CTLFLAG_L
     &battery_soc_estimated, 0, "1 only when SOC had to be estimated from voltage");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_charger_action, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_charger_action, 0, "last Qualcomm charger action, for diagnostics");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_poll_error, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_poll_error, 0, "last charger mailbox return code (independent of cache validity)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_misses, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_misses, 0, "consecutive polls without a new valid battery sample");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_fg_raw, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_fg_raw, 0, "last snapshot's verified monotonic SOC byte, -1 when unavailable");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_fw_soc, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_fw_soc, 0, "last snapshot's Qualcomm charger SOC, -1 when unavailable");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_gauge, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_from_gauge, 0, "1 if the reported SOC came directly from PMI8998");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_telemetry_valid, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_telemetry_valid, 0, "1 for fresh firmware current and temperature, 0 for retained or unknown");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_cable_unknown, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_cable_unknown, 0, "1 if the current cable query failed and the last known state was retained");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_presence_unknown, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_presence_unknown, 0, "1 if the battery presence query failed");
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, battery_presence_errors, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_presence_errors, "snapshots with a failed battery or charger presence query");
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, battery_updates, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_updates, "new battery samples reported to IOKit");
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, battery_failures, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_failures, "polls without a new valid battery sample");
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, battery_stale_reads, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_stale_reads, "polls that returned an already consumed firmware sample");
 
 static bool
 battery_snapshot(struct loader_battery *out)
@@ -119,6 +154,106 @@ battery_scaled(int32_t value, int32_t scale)
 	return (int32_t)result;
 }
 
+/*
+ * A successful mailbox request only confirms that the loader ran. Conversely,
+ * an older loader can refresh its cache independently of the mailbox. Use the
+ * firmware poll counter, not SOC or the return code, to identify a new sample.
+ * Equality handles counter wrap and repeated percentages with new measurements.
+ */
+static bool
+battery_read_new(struct loader_battery *sample)
+{
+	for (unsigned attempt = 0; attempt < 2; attempt++) {
+		/* Give an in-flight publication one chance to complete. Only reread
+		 * memory here: repeating the UFS request also runs charger actions. */
+		if (attempt) delay_for_interval(20, NSEC_PER_MSEC);
+		if (!battery_snapshot(sample)) continue;
+		if (sample->magic != LOADER_BATTERY_MAGIC || sample->version != LOADER_BATTERY_VERSION ||
+		    sample->size < sizeof(*sample)) return false;
+		if (battery_have_poll && sample->polls == battery_last_poll) {
+			if (attempt) battery_stale_reads++;
+			continue;
+		}
+		battery_have_poll = true;
+		battery_last_poll = sample->polls;
+		return true;
+	}
+	return false;
+}
+
+/* Gen3 monotonic SOC reserves the two endpoints. The loader encodes raw+1
+ * in the former zero-filled reserved word after matching both copies. */
+static int
+battery_fg_percent(int raw)
+{
+	if (raw < 0 || raw > 255) return -1;
+	if (raw == 0 || raw == 255) return raw == 0 ? 0 : 100;
+	return 1 + ((raw - 1) * 98 + 126) / 253;
+}
+
+static int
+battery_select_soc(const struct loader_battery *s)
+{
+	static int previous = -1, anchor = -1, direction;
+	static unsigned unchanged, divergent;
+	static bool use_gauge;
+	static unsigned endpoint_reads;
+	static bool endpoint_selected;
+	int fw = (s->flags & LOADER_BATTERY_VALID) && s->soc_percent >= 0 &&
+	    s->soc_percent <= 100 ? s->soc_percent : -1;
+	int raw = (s->flags & LOADER_BATTERY_PRESENT) && s->reserved >= 1 &&
+	    s->reserved <= 256 ? (int)s->reserved - 1 : -1;
+	int fg = battery_fg_percent(raw);
+
+	battery_fg_raw = raw;
+	battery_fw_soc = fw;
+	battery_telemetry_valid = fw >= 0;
+	if (fw < 0 || fw != previous) {
+		previous = fw;
+		anchor = fg;
+		unchanged = divergent = 0;
+		use_gauge = false;
+	} else if (fg < 0) {
+		divergent = 0;
+	} else {
+		if (anchor < 0) anchor = fg;
+		if (unchanged < 60) unchanged++;
+		/* A fixed calibration offset or one point of rounding is normal.
+		 * Require a minute of identical firmware readings AND three
+		 * successive observations of independent movement away from it. */
+		int delta = (fg <= fw - 2 && fg <= anchor - 2) ? -1 :
+		    (fg >= fw + 2 && fg >= anchor + 2) ? 1 : 0;
+		if (!delta || delta != direction) divergent = 0;
+		direction = delta;
+		if (delta && divergent < 3) divergent++;
+		if (unchanged >= 60 && divergent >= 3) use_gauge = true;
+		if (fg == fw) use_gauge = false;
+	}
+	/* A verified MSOC byte of 255 is exactly 100%, not a calibration
+	 * offset. The normal >=2-point divergence rule can never fix fw=99,
+	 * fg=100. Require three valid endpoint reads before selecting it with
+	 * valid firmware. Once a missing-fw fallback already selected that
+	 * same endpoint, do not undo it when the unchanged fw=99 comes back.
+	 * A new real gauge value below 255 or firmware below 99 ends selection. */
+	if ((fw >= 0 && fw < 99) || (raw >= 0 && raw < 255)) {
+		endpoint_reads = 0;
+		endpoint_selected = false;
+	} else if (raw == 255) {
+		if (endpoint_reads < 3) endpoint_reads++;
+		if (fw < 0 || endpoint_reads >= 3) endpoint_selected = true;
+	}
+	if (endpoint_selected && (fw == 99 || raw == 255)) {
+		battery_from_gauge = 1;
+		return 100;
+	}
+	if (fg >= 0 && (fw < 0 || use_gauge)) {
+		battery_from_gauge = 1;
+		return fg;
+	}
+	if (fw >= 0) battery_from_gauge = 0;
+	return fw;
+}
+
 static void
 battery_poll(void)
 {
@@ -126,35 +261,60 @@ battery_poll(void)
 	struct hakios_battery_state report = { .size = sizeof(report) };
 	bool voltage_valid;
 
-	if (!battery_snapshot(&sample) || sample.magic != LOADER_BATTERY_MAGIC ||
-	    sample.version != LOADER_BATTERY_VERSION || sample.size < sizeof(sample) ||
-	    !(sample.flags & LOADER_BATTERY_VALID) || sample.soc_percent < 0 || sample.soc_percent > 100) {
+	battery_poll_error = hakios_ufs_charger_poll();
+	int soc = -1;
+	if (battery_read_new(&sample)) {
+		battery_presence_unknown = (sample.flags & LOADER_BATTERY_PRESENCE_UNKNOWN) != 0;
+		battery_cable_unknown = (sample.flags & LOADER_BATTERY_CABLE_UNKNOWN) != 0;
+		if (battery_presence_unknown || battery_cable_unknown) battery_presence_errors++;
+		soc = battery_select_soc(&sample);
+		if (soc >= 99 && (sample.flags & LOADER_BATTERY_FULL) &&
+		    (sample.flags & LOADER_BATTERY_VALID) &&
+		    (sample.flags & LOADER_BATTERY_PRESENT) &&
+		    (sample.flags & LOADER_BATTERY_CHARGER_PRESENT) &&
+		    !battery_presence_unknown && !battery_cable_unknown) soc = 100;
+	}
+	if (soc < 0) {
+		/* Preserve the last valid SOC and temperature, including for the
+		 * low-battery and torch guards. Never infer charge from voltage. */
+		if (battery_misses < INT32_MAX) battery_misses++;
 		battery_failures++;
+		battery_telemetry_valid = 0;
 		return;
 	}
 	voltage_valid = (sample.flags & LOADER_BATTERY_VOLTAGE_VALID) != 0 && sample.voltage_mv >= 2500 &&
 	    sample.voltage_mv <= 5000;
-	battery_soc_percent = sample.soc_percent;
+	battery_soc_percent = soc;
 	battery_voltage_mv = voltage_valid ? sample.voltage_mv : -1;
-	battery_current_ma = sample.current_ma;
-	battery_temperature_c = sample.temperature_c;
-	battery_present = (sample.flags & LOADER_BATTERY_PRESENT) != 0;
-	battery_charger_present = (sample.flags & LOADER_BATTERY_CHARGER_PRESENT) != 0;
-	battery_charging = (sample.flags & LOADER_BATTERY_CHARGING) != 0;
-	battery_soc_estimated = (sample.flags & LOADER_BATTERY_SOC_ESTIMATED) != 0;
+	if (battery_telemetry_valid) {
+		battery_current_ma = sample.current_ma;
+		battery_temperature_c = sample.temperature_c;
+	}
+	/* A failed protocol call leaves a zero-initialized output byte. Sending
+	 * that as an unplug wakes SpringBoard even while current flows in.
+	 * A successful unplug is always reflected on the very first sample. */
+	if (!battery_presence_unknown) battery_present = (sample.flags & LOADER_BATTERY_PRESENT) != 0;
+	if (!battery_cable_unknown) battery_charger_present = (sample.flags & LOADER_BATTERY_CHARGER_PRESENT) != 0;
+	battery_charging = battery_telemetry_valid && battery_charger_present && battery_present &&
+	    soc < 100 && sample.current_ma < 0;
+	battery_soc_estimated = !battery_from_gauge && (sample.flags & LOADER_BATTERY_SOC_ESTIMATED) != 0;
 	battery_charger_action = (int)sample.charger_action;
-	report.percent_hundredths = sample.soc_percent * 100;
+	report.percent_hundredths = soc * 100;
 	report.voltage_uv = voltage_valid ? sample.voltage_mv * 1000 : 0;
 	/* Qualcomm: negative into the battery. Darwin: positive into the battery. */
-	report.current_ua = battery_scaled(sample.current_ma == INT32_MIN ? INT32_MAX : -sample.current_ma, 1000);
-	report.temperature_hundredths = battery_scaled(sample.temperature_c, 100);
+	/* INT32_MIN means unavailable to HakiosBattery::report. Do not replace
+	 * a real reading with zeros on a gauge-only sample, even at boot. */
+	report.current_ua = battery_telemetry_valid ?
+	    battery_scaled(sample.current_ma == INT32_MIN ? INT32_MAX : -sample.current_ma, 1000) : INT32_MIN;
+	report.temperature_hundredths = battery_telemetry_valid ? battery_scaled(sample.temperature_c, 100) : INT32_MIN;
 	report.present = battery_present;
 	report.external = battery_charger_present;
 	report.status = battery_charging ? 1 : battery_charger_present ?
-	    (sample.soc_percent == 100 ? 4 : 3) : 2;
+	    (soc == 100 ? 4 : 3) : 2;
 	/* Already decoded above: the DSP entry point would overwrite the source,
 	 * estimated-SOC flag, firmware action and unknown-voltage sentinel. */
 	battery_source_dsp = 0;
+	battery_misses = 0;
 	battery_updates++;
 	HakiosBatteryReport(&report, sizeof(report));
 }
@@ -200,6 +360,7 @@ hakios_battery_report(const struct hakios_battery_state *b)
 		battery_cycles = b->cycles;
 	}
 	battery_source_dsp = 1;
+	battery_telemetry_valid = 1;
 	battery_updates++;
 	HakiosBatteryReport(b, sizeof(*b));
 }
@@ -208,16 +369,32 @@ static void
 battery_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	for (unsigned tick = 0;; tick++) {
-		(void)hakios_ufs_charger_poll();
+		int old_soc = battery_soc_percent, old_charger = battery_charger_present;
+		int old_source = battery_from_gauge, old_valid = battery_telemetry_valid;
+		int old_unknown = battery_cable_unknown | (battery_presence_unknown << 1);
+		bool recovering = battery_misses != 0;
+
 		battery_poll();
-		if (tick % 12 == 0) {
+		if (battery_misses) {
+			if (!recovering || tick % 60 == 0) {
+				printf("battery: no fresh sample, misses=%d poll=%u ufs=%d stale=%llu\n",
+				    battery_misses, battery_last_poll, battery_poll_error, battery_stale_reads);
+			}
+		} else if (tick % 60 == 0 || recovering || old_soc != battery_soc_percent ||
+		    old_charger != battery_charger_present || old_source != battery_from_gauge ||
+		    old_valid != battery_telemetry_valid ||
+		    old_unknown != (battery_cable_unknown | (battery_presence_unknown << 1))) {
 			printf("battery: SOC=%d%%%s, V=%d mV, I=%d mA, T=%d C, battery=%d charger=%d charging=%d "
-			    "action=%d (%llu reads, %llu failed)\n", battery_soc_percent,
+			    "action=%d (%llu reads, %llu failed) poll=%u ufs=%d fw=%d fg_raw=%d src=%s telemetry=%s "
+			    "cable_unknown=%d present_unknown=%d presence_errors=%llu\n", battery_soc_percent,
 			    battery_soc_estimated ? " (voltage estimate)" : "", battery_voltage_mv,
 			    battery_current_ma, battery_temperature_c, battery_present, battery_charger_present,
-			    battery_charging, battery_charger_action, battery_updates, battery_failures);
+			    battery_charging, battery_charger_action, battery_updates, battery_failures,
+			    battery_last_poll, battery_poll_error, battery_fw_soc, battery_fg_raw,
+			    battery_from_gauge ? "gauge" : "firmware", battery_telemetry_valid ? "fresh" : "retained",
+			    battery_cable_unknown, battery_presence_unknown, battery_presence_errors);
 		}
-		delay_for_interval(5000, NSEC_PER_MSEC);
+		delay_for_interval(1000, NSEC_PER_MSEC);
 	}
 }
 
@@ -247,6 +424,6 @@ hakios_battery_init(void)
 		    shared_battery->magic, shared_battery->version, shared_battery->size);
 		return;
 	}
-	printf("battery: Qualcomm UEFI cache at pa %#llx; polling every 5 seconds\n", shared_pa);
+	printf("battery: Qualcomm UEFI cache at pa %#llx; polling every second\n", shared_pa);
 	if (kernel_thread_start(battery_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }

@@ -368,7 +368,9 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	ufs_page->ask.op = op;
 	__asm__ volatile ("dmb sy" ::: "memory");
 	ufs_page->ask.request = seq;
-	__asm__ volatile ("dmb sy" ::: "memory");
+	/* Complete publication before waking the resident loader. It can be in
+	 * WFE between mailbox checks. Its timer also covers older kernels. */
+	__asm__ volatile ("dsb sy\nsev" ::: "memory");
 
 	/* The full8 kernel executes this request on CPU 0; legacy loaders
 	 * retain the resident-core mailbox path. The existing mutex serializes both. */

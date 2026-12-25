@@ -133,9 +133,15 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	setMaxCapacity(100);
 	/* (a negative voltage from the DSP would become about 4 million mV as an unsigned number: 0 instead) */
 	setVoltage(b->voltage_uv > 0 ? (unsigned) (b->voltage_uv / 1000) : 0);
-	setAmperage(b->current_ua / 1000);
-	number("InstantAmperage", b->current_ua / 1000);
-	number("Temperature", b->temperature_hundredths);
+	/* The independent SOC registers carry neither current nor temperature.
+	 * Keep previous properties, or leave them absent on an initial partial read. */
+	bool fresh = b->current_ua != INT32_MIN && b->temperature_hundredths != INT32_MIN;
+	flag("HakiosTelemetryValid", fresh);
+	if (fresh) {
+		setAmperage(b->current_ua / 1000);
+		number("InstantAmperage", b->current_ua / 1000);
+		number("Temperature", b->temperature_hundredths);
+	}
 	if (b->charge_uah > 0) {
 		number("AppleRawCurrentCapacity", b->charge_uah / 1000);
 	}

@@ -33,6 +33,8 @@ def main():
         for case in ('dhcp', 'control', 'ipa-timeout', 'data'):
             subprocess.run([sys.executable, '-B', TESTS / f'test-mobile-{case}.py'],
                            cwd=work, check=True, timeout=120)
+        subprocess.run([sys.executable, '-B', TESTS / 'test-wifi-speed.py'],
+                       cwd=work, check=True, timeout=60)
         hotspot_tests(work)
 
 
