@@ -4,6 +4,12 @@
 
 > **刷机前请先备份。** 首次安装或转换分区布局会清空 Android、其他系统及原有 iOS 数据。GitHub 的 **Download ZIP** 只提供本页列出的源码和组件，无法直接刷入手机。
 
+## 蜂窝数据和个人热点
+
+`net004` 已在一台 MIX 2S 上验证归属网 LTE 数据、普通 Wi-Fi 和个人热点。一台设备通过 2.4 GHz WPA2 热点获得了 IP 地址，手机收到了该设备的 IPv4 回包。热点与普通 Wi-Fi 轮流使用，数据和热点默认关闭。
+
+本次发布包含[网络源码、接入说明和离线测试](src/devices/polaris/network/)。已有 `set24d` 完整包及预编译组件保持原版，未包含这次网络更新。
+
 ## 仓库内容
 
 | 目录 | 内容 |
@@ -12,6 +18,7 @@
 | [userland](userland/) | 按 `/polaris` 目录结构存放的 19 个用户态组件，包括相机、显示、亮度、传感器、无线网络和存储组件 |
 | [src/cam](src/cam/) | 相机采集、软件 ISP、预览、拍照、H.264 视频和音频处理 |
 | [src/devices/polaris/drivers](src/devices/polaris/drivers/) | 相机、闪光灯、触摸、按键与背光驱动 |
+| [src/devices/polaris/network](src/devices/polaris/network/) | `net004` 蜂窝数据、Wi-Fi 与个人热点驱动、设置页面、网络服务和回归测试 |
 | [src/drivers](src/drivers/) · [src/xnu](src/xnu/) | 电源、输入、存储、Wi-Fi、音频和显示相关内核源码 |
 | [src/hakios-metal](src/hakios-metal/) | Adreno 图形渲染、计算、纹理和命令提交代码 |
 | [src/userland/src](src/userland/src/) · [src/xnuloader](src/xnuloader/) | 系统设置、传感器、文件服务、无线通信及引导程序源码 |

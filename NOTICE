@@ -17,6 +17,13 @@ The camera and input sources credit the referenced hardware descriptions
 and register tables in their respective files. The display implementation
 draws on youzjuzi/dipper-xnu at 5fcd75220a6bec12f55e2c8284f4d0854c73c24c.
 
+The net004 selection under src/devices/polaris/network keeps kernel driver
+overlays in drivers/ and user-space sources in userland/. File-specific
+SPDX notices are preserved. The modem sources reference libqmi 1.36.0
+message definitions and Linux v6.6 IPA/GSI register layouts. The ath10k
+integration uses a separately supplied wireless source tree. This selection
+does not include that tree, the modem firmware, or device calibration data.
+
 The package manifest identifies external files by name, size and digest.
 Those entries do not convey any rights to Apple system images, vendor
 firmware or the external tools listed in the manifest.

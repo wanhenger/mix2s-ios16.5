@@ -1,0 +1,28 @@
+/* SPDX-License-Identifier: MIT */
+/* Generated from unmodified original Polaris commercial MCFG trailers. */
+#ifndef POLARIS_CARRIER_POLICY_H
+#define POLARIS_CARRIER_POLICY_H
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+struct carrier_profile {const char *name;uint32_t bytes,version;uint8_t id[20];unsigned count;uint16_t plmn[8][2];};
+static const struct carrier_profile carrier_profiles[]={
+ {"Volte_OpenMkt-Commercial-CMCC",53780u,0x801202fu,{0x11,0xa4,0xa0,0x33,0xd3,0x1e,0x68,0xbe,0x7a,0xed,0x2e,0xcf,0x72,0x2f,0xb0,0x9e,0x34,0x5c,0x3c,0x84},6u,{{460,0},{460,2},{460,7},{460,8},{460,4},{460,13}}},
+ {"VoLTE-CU",52848u,0x8011578u,{0xb2,0xc5,0x39,0x21,0x50,0xcd,0x3e,0xdb,0x89,0xa8,0xe7,0x3c,0xe1,0x1d,0x46,0x35,0x1b,0xff,0x60,0xb5},3u,{{460,1},{460,6},{460,9}}},
+ {"VoLTE_OPNMKT_CT",68300u,0x80113fbu,{0xb4,0xd0,0x5b,0x02,0x88,0x85,0xe5,0x89,0xa6,0x6f,0xb6,0xd4,0xa9,0x36,0x0d,0x64,0xb7,0x2f,0xf1,0x0d},7u,{{460,3},{460,5},{460,11},{460,12},{455,2},{455,7},{460,59}}},
+ {"hVoLTE_OPNMKT_CT",68932u,0x80113ecu,{0x2c,0x4a,0x5b,0x06,0xe0,0x5e,0x1e,0x62,0xa1,0x8d,0xf1,0xac,0x90,0x87,0x54,0x24,0x7c,0x6f,0xfb,0x48},7u,{{460,3},{460,5},{460,11},{460,12},{455,2},{455,7},{460,59}}},
+ {"ROW_Commercial",50324u,0x8010814u,{0xf1,0xc6,0xcc,0x24,0xd6,0xda,0x05,0x13,0x5b,0x06,0x7a,0x60,0xeb,0x46,0x0f,0x77,0x38,0x1c,0xed,0x28},0u,{{0,0}}},
+};
+static inline bool carrier_bytes_equal(const uint8_t *a,const uint8_t *b,size_t n){for(size_t i=0;i<n;i++)if(a[i]!=b[i])return false;return true;}
+static inline int carrier_profile_id(const uint8_t *id,size_t n){
+ if(n!=20)return -1;
+ for(unsigned i=0;i<sizeof(carrier_profiles)/sizeof(carrier_profiles[0]);i++)if(carrier_bytes_equal(id,carrier_profiles[i].id,n))return (int)i;
+ return -1;
+}
+static inline bool carrier_profile_home(unsigned i,unsigned mcc,unsigned mnc){
+ if(i>=sizeof(carrier_profiles)/sizeof(carrier_profiles[0]))return false;
+ const struct carrier_profile *p=&carrier_profiles[i];
+ for(unsigned n=0;n<p->count;n++)if(p->plmn[n][0]==mcc && p->plmn[n][1]==mnc)return true;
+ return false;
+}
+#endif
