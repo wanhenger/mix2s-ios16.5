@@ -40,3 +40,8 @@ kernel, personalized boot image or device backup is distributed here.
 The package manifest identifies external files by name, size and digest.
 Those entries do not convey any rights to Apple system images, vendor
 firmware or the external tools listed in the manifest.
+
+The fcs02 and mus02 service staging sources read separately supplied system
+files at build time; no Apple service definitions or executables are included.
+The scn06 experimental source overlay and host-only test fixtures retain the
+same upstream provenance and file-specific terms as the stable source selection.

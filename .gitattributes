@@ -6,3 +6,5 @@
 /src/xnu/polaris-standby-sched.patch whitespace=-space-before-tab
 /src/userland/wallpaper-sharing.patch whitespace=-space-before-tab
 /src/userland/timer-services.patch whitespace=-space-before-tab
+/src/userland/focus-music-services.patch whitespace=-space-before-tab
+/src/experimental/scene-frequency/interactive-sched.patch whitespace=-space-before-tab,-blank-at-eol

@@ -1,0 +1,68 @@
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -2046,14 +2046,16 @@
+ /* Polaris pairs independent LITTLE CPUs with big CPUs as SMT siblings.
+  * Only the Polaris governor arms this hint, after a quiet display blank.
+  * Do not alter the topology, eligible CPU mask, or real-time queues. */
++#include "../../bsd/dev/polaris_interactive_policy.h"
++bool sched_polaris_background;
+ bool sched_polaris_standby;
+ extern bool hakios_polaris_display_suspended(void);
+ 
+ static inline bool
+ polaris_quiet(void)
+ {
+-	return sched_slow_secondaries && os_atomic_load(&sched_polaris_standby, relaxed) &&
+-	       hakios_polaris_display_suspended();
++	return sched_slow_secondaries && ((os_atomic_load(&sched_polaris_standby, relaxed) &&
++	       hakios_polaris_display_suspended()) || os_atomic_load(&sched_polaris_background, relaxed));
+ }
+ 
+ /* Each slot belongs to the CPU's pset lock. choose_processor() keeps
+@@ -2071,11 +2073,17 @@
+ 	return processor->state == PROCESSOR_DISPATCHING;
+ }
+ 
++static inline int
++polaris_priority_limit(void)
++{
++	return hakios_polaris_display_suspended() ? BASEPRI_FOREGROUND : BASEPRI_UTILITY + 1;
++}
++
+ static inline bool
+ polaris_background(thread_t thread)
+ {
+-	return thread->sched_pri < BASEPRI_FOREGROUND && thread->base_pri < BASEPRI_FOREGROUND &&
+-	       thread->bound_processor == PROCESSOR_NULL && !thread_no_smt(thread);
++	return interactive_background(thread->sched_pri, thread->base_pri, polaris_priority_limit(),
++	    thread->bound_processor != PROCESSOR_NULL, thread_no_smt(thread));
+ }
+ 
+ /* A real standby dispatch survives a display wake, once. A running
+@@ -2087,7 +2095,7 @@
+ 	if (!directed && !(processor->state == PROCESSOR_RUNNING && polaris_quiet() && polaris_background(thread))) {
+ 		return false;
+ 	}
+-	return !SCHED(processor_queue_has_priority)(processor, BASEPRI_FOREGROUND, TRUE);
++	return !SCHED(processor_queue_has_priority)(processor, polaris_priority_limit(), TRUE);
+ }
+ 
+ static inline processor_t
+@@ -2104,7 +2112,7 @@
+ 		processor_t primary = p->processor_primary;
+ 		if (primary != p && primary->current_pri < BASEPRI_RTQUEUES &&
+ 		    !processor_active_thread_no_smt(primary) &&
+-		    !SCHED(processor_queue_has_priority)(p, BASEPRI_FOREGROUND, TRUE)) {
++		    !SCHED(processor_queue_has_priority)(p, polaris_priority_limit(), TRUE)) {
+ 			return p;
+ 		}
+ 	}
+@@ -2195,7 +2203,7 @@
+ 		for (int cpuid = lsb_first(running_secondaries); cpuid >= 0; cpuid = lsb_next(running_secondaries, cpuid)) {
+ 			processor_t sprocessor = processor_array[cpuid];
+ 
+-			if (sprocessor->current_pri < BASEPRI_FOREGROUND && polaris_quiet()) {
++			if (sprocessor->current_pri < polaris_priority_limit() && polaris_quiet()) {
+ 				continue;
+ 			}
+ 			if (sprocessor->current_pri < BASEPRI_RTQUEUES && sprocessor->current_pri > highest &&
