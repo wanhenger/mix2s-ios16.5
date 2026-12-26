@@ -1,8 +1,8 @@
 'use strict';
-// USB control of Polaris HakiOS. Always select a known serial, never the first device.
+// USB control of Polaris HakiOS. Only act on a uniquely identified phone.
 const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process');
 const assert=require('node:assert/strict'),{query}=require('./probe-adb-servers.cjs');
-const ROOT=__dirname,FB=path.join(ROOT,'tools/platform-tools/fastboot.exe');
+const ROOT=path.resolve(process.env.HAKIOS_PACKAGE_ROOT||__dirname),FB=path.join(ROOT,'tools/platform-tools/fastboot.exe');
 const LOADER='xnuloader',PORTS=[5037,5039,5047];
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 function run(serial,args,{timeout=5000}={}){
@@ -15,33 +15,56 @@ function value(serial,key){
  const line=result.split(/\r?\n/).find(s=>s.startsWith(key+':'));
  assert(line,'Missing USB field '+key);return line.slice(key.length+1).trim();
 }
+function validSerial(serial){
+ return typeof serial==='string'&&/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(serial)&&!/^(?:xnuloader|unknown|null|0+)$/i.test(serial);
+}
+function recoveryProperty(port,serial,key){
+ const args=['-P',String(port),'-s',serial,'shell','getprop '+key];
+ const r=cp.spawnSync(path.join(path.dirname(FB),'adb.exe'),args,{windowsHide:true,timeout:5000,encoding:'utf8'});
+ if(r.error||r.status!==0)throw Error('Recovery '+key+': '+String(r.error||r.stderr||r.stdout).trim());
+ return r.stdout.trim();
+}
 async function state(){
  const listed=run(null,['devices']).split(/\r?\n/).map(l=>l.match(/^(\S+)\s+fastboot\b/)).filter(Boolean);
- assert(listed.length<=1,'Please connect only one phone');
- if(listed.length){
-  const serial=listed[0][1],product=value(serial,'product');
-  if(serial===LOADER&&product==='xnuloader'){
-   let control='unavailable';try{control=value(LOADER,'usb-control');}catch{}
-   return {mode:'hakios',usb_control:control};
-  }
-  assert(product==='polaris','Wrong bootloader product');return {mode:'fastboot'};
- }
+ const ambiguous='Please connect only one phone';
+ assert(listed.length<=1,ambiguous);
  const replies=await Promise.all(PORTS.map(async port=>({port,reply:await query(port,'host:devices-l')})));
- const found=new Map();
+ // A single Recovery may be listed by several local ADB servers. Two transports
+ // on the same server are ambiguous even if their USB serials are identical.
+ let adb;
  for(const {port,reply} of replies){
   if(!reply.startsWith('OKAY: '))continue;
-  for(const line of reply.slice(6).split(/\r?\n/)){
-   const match=line.match(/^(\S+)\s+(recovery|device|offline|unauthorized)\b/);
-   if(match)found.set(match[1],{port,serial:match[1],mode:match[2],line});
+  const rows=reply.slice(6).split(/\r?\n/).filter(l=>l.trim());
+  if(!rows.length)continue;
+  assert(!listed.length&&rows.length===1,ambiguous);
+  const match=rows[0].match(/^(\S+)\s+(\S+)/);
+  assert(match,'Malformed ADB device listing');
+  const [,serial,mode]=match;
+  assert(!adb||adb.serial===serial,ambiguous);
+  if(!adb||adb.mode!=='recovery')adb={serial,mode,port};
+ }
+ if(listed.length){
+  const serial=listed[0][1];
+  if(serial===LOADER){
+   assert(value(serial,'product')==='xnuloader','Wrong loader product');
+   let control='unavailable';try{control=value(serial,'usb-control');}catch{}
+   // xnuloader is the USB transport name. Older loaders lack the optional field.
+   const result={mode:'hakios',usb_control:control};
+   let phone;try{phone=value(serial,'serialno');}catch{}
+   if(validSerial(phone)&&phone.length<=31)result.serial=phone;
+   return result;
   }
+  assert(validSerial(serial),'Invalid phone serial');
+  assert(value(serial,'product')==='polaris','Wrong bootloader product');
+  return {mode:'fastboot',serial};
  }
- assert(found.size<=1,'Please connect only one phone');
- for(const device of found.values())if(device.mode==='recovery'){
-  const probe=cp.spawnSync(path.join(ROOT,'tools/platform-tools/adb.exe'),['-P',String(device.port),'-s',device.serial,'shell','getprop ro.product.device'],{windowsHide:true,timeout:5000,encoding:'utf8'});
-  assert(!probe.error&&probe.status===0&&probe.stdout.trim()==='polaris','Wrong or unavailable Recovery product');
-  return {mode:'recovery',adb_port:device.port};
- }
- return {mode:'disconnected'};
+ if(adb?.mode!=='recovery')return {mode:'disconnected'};
+ const {port,serial}=adb;
+ assert(validSerial(serial),'Invalid phone serial');
+ const prop=key=>recoveryProperty(port,serial,key);
+ assert(prop('ro.product.device')==='polaris','Wrong Recovery product');
+ assert((prop('ro.serialno')||prop('ro.boot.serialno'))===serial,'Recovery serial mismatch');
+ return {mode:'recovery',serial,adb_port:port};
 }
 async function waitFor(mode,seconds=45,{requireDeparture=false}={}){
  const end=Date.now()+seconds*1000;
@@ -51,7 +74,7 @@ async function waitFor(mode,seconds=45,{requireDeparture=false}={}){
   catch(error){
    // Windows can time out enumerating USB while the bootloader driver detaches.
    // Retry observations only; never replay the acknowledged reboot request.
-   if(!/ETIMEDOUT|not found|no devices|device disconnected/i.test(error.message))throw error;
+   if(!/ETIMEDOUT|not found|no devices|device disconnected|^Invalid phone serial$/i.test(error.message))throw error;
    lastError=error.message;
   }
   await sleep(500);
@@ -77,6 +100,7 @@ async function reboot(target){
  run(LOADER,target==='system'?['reboot']:['oem','reboot',target==='fastboot'?'bootloader':'recovery']);
  // OKAY only acknowledges the request. Report success after actual enumeration.
  const observed=await waitFor(target==='system'?'hakios':target,90,{requireDeparture:target==='system'});
+ if(current.serial&&observed.serial)assert(current.serial===observed.serial,'Phone serial changed during reboot');
  return {requested:target,observed,verified:true};
 }
 async function main(args){

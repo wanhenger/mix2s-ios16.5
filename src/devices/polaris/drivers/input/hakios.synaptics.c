@@ -122,12 +122,14 @@ static uint32_t syn_page_hits, syn_page_selects;
  */
 static volatile bool syn_display_on = true;
 static uint32_t syn_display_wake;
+static uint32_t syn_display_generation, syn_blocked_slots;
 
 void
 hakios_synaptics_display_set(unsigned power)
 {
 	bool on = power != 0;
 	bool was = __atomic_exchange_n(&syn_display_on, on, __ATOMIC_ACQ_REL);
+	if (was && !on) __atomic_add_fetch(&syn_display_generation, 1, __ATOMIC_RELEASE);
 
 	if (!was && on) {
 		thread_wakeup((event_t)&syn_display_wake);
@@ -138,6 +140,7 @@ static void
 syn_wait_display(void)
 {
 	while (!__atomic_load_n(&syn_display_on, __ATOMIC_ACQUIRE)) {
+		hakios_tl("synaptics: display asleep; polling parked reports=%u\n", syn_reports);
 		assert_wait((event_t)&syn_display_wake, THREAD_UNINT);
 		if (!__atomic_load_n(&syn_display_on, __ATOMIC_ACQUIRE)) {
 			thread_block(THREAD_CONTINUE_NULL);
@@ -623,12 +626,16 @@ syn_report(void)
 	syn_reports++;
 	for (unsigned slot = 0; slot < syn_slots; ++slot) {
 		if (!present[slot]) {
+			syn_blocked_slots &= ~(1u << slot);
 			if (syn_contact[slot].down) {
 				hakios_touch_post(HAKIOS_TOUCH_UP, slot, syn_contact[slot].x, syn_contact[slot].y);
 				syn_contact[slot].down = false;
 			}
 			continue;
 		}
+		/* A contact first seen after wake may have begun while dark. Keep it
+		 * blocked until a valid report confirms its physical lift. */
+		if (syn_blocked_slots & (1u << slot)) continue;
 		if (!syn_contact[slot].down) {
 			hakios_touch_post(HAKIOS_TOUCH_DOWN, slot, x[slot], y[slot]);
 			syn_contact[slot].down = true;
@@ -648,6 +655,7 @@ syn_report(void)
 static void
 syn_thread(void *arg __unused, wait_result_t result __unused)
 {
+	uint32_t display_generation = 0;
 	syn_gpio = ml_io_map(SYNAPTICS_TLMM_NORTH, SYNAPTICS_GPIO_WINDOW);
 	syn_reset_gpio = ml_io_map(SYNAPTICS_TLMM_NORTH + syn_cfg_off(SYNAPTICS_RESET), SYNAPTICS_GPIO_STRIDE);
 	if (syn_gpio == 0 || syn_reset_gpio == 0) {
@@ -685,10 +693,15 @@ syn_thread(void *arg __unused, wait_result_t result __unused)
 		 * this does the same and only stops when the controller itself stops answering.
 		 */
 		for (;;) {
-			if (!__atomic_load_n(&syn_display_on, __ATOMIC_ACQUIRE)) {
+			syn_wait_display();
+			uint32_t generation = __atomic_load_n(&syn_display_generation, __ATOMIC_ACQUIRE);
+			if (generation != display_generation) {
+				display_generation = generation;
 				syn_page_valid = false;
-				syn_wait_display();
-				hakios_tl("synaptics: display lit again; polling resumed\n");
+				syn_release();
+				syn_blocked_slots = (1u << SYNAPTICS_MAX_SLOTS) - 1u;
+				hakios_tl("synaptics: polling resumed generation=%u reports=%u\n",
+				    generation, syn_reports);
 			}
 			syn_frames++;
 			syn_report();

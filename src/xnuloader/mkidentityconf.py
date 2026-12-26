@@ -13,6 +13,8 @@ Two kinds of value, and they come from different places:
 
 A missing file is not an error: the defaults below are written, so a device without one still builds.
 An unknown key is an error, so that a typo does not silently leave a value at its default.
+Polaris gets serial-number at boot from UFS or the device.serial payload.
+The serial-number key remains in the shared configuration format for other platforms.
 
 Keys:
   serial-number, mlb-serial-number, model-number, region-info, regulatory-model-number

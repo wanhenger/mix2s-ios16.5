@@ -11,7 +11,7 @@
  */
 #include "efi.h"
 #include "identity.h"         /* who Darwin shall think we are: from the iPhone's own device tree (mkidentity.py) */
-#include "identity_conf.h"    /* the serial number and the UDID's inputs: devices/<device>/identity.conf (mkidentityconf.py) */
+#include "identity_conf.h"    /* model and defaults for platforms without a board serial */
 #include "usb_control.h"
 #include "polaris_rtc.h"      /* read-only PM8998 counter plus this device's RTC/UTC calibration */
 
@@ -2566,6 +2566,8 @@ block_synthesize_gpt(efi_block_io *bio, uint64_t unit, uint8_t lun, uint64_t res
 	print("ufs: unit %d: built %d GPT partition views from its raw LUN\n", unit, (uint64_t)added);
 }
 
+#include "polaris_serial.h"
+
 static void
 block_start(void)
 {
@@ -2601,6 +2603,8 @@ block_start(void)
 			units[nunits].path = dp;
 			units[nunits].path_bytes = device_path_bytes(dp);
 			units[nunits].lun = device_path_print(nunits, dp);
+			if (PLAT == &platform_polaris && !polaris_board_serial[0])
+				polaris_ufs_serial(BS, handles[i], dp, polaris_board_serial);
 			nunits++;
 		}
 		/* (the handle array is pool memory this function owns; units[] holds the protocols, not the array) */
@@ -3261,6 +3265,7 @@ struct payload_info {
 	const uint8_t *ramdisk;
 	uint32_t ramdisk_size;
 	const char *cmdline;
+	const char *device_serial;
 	uint64_t checkpoint;
 	uint64_t forced_base;
 	uint64_t resident_rd;           /* size of a root image the host put at the resident address */
@@ -3338,6 +3343,9 @@ parse_payload(struct payload_info *pi, int verbose)
 			pi->kernel_size = e->size;
 		} else if (str_eq(e->name, "cmdline")) {
 			pi->cmdline = text;
+		} else if (str_eq(e->name, "device.serial")) {
+			if (pi->device_serial || !polaris_valid_serial(text, e->size)) return 0;
+			pi->device_serial = text;
 		} else if (str_eq(e->name, "physbase")) {
 			pi->forced_base = parse_number(text, 16); /* testing aid; must be free RAM */
 		} else if (str_eq(e->name, "resident")) {
@@ -3822,8 +3830,21 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (ufs_requested >= 1) {
 		ufs_survey();
 	}
+	/* The loader stays resident across runs. Never reuse the preceding payload's identity. */
+	memset(polaris_board_serial, 0, sizeof(polaris_board_serial));
 	if (ufs_requested >= 2) {
 		block_start();
+	}
+	if (PLAT == &platform_polaris) {
+		if (polaris_board_serial[0]) {
+			print("board serial: UFS\n");
+		} else if (pi.device_serial) {
+			memcpy(polaris_board_serial, pi.device_serial, str_len(pi.device_serial) + 1);
+			print("board serial: Recovery\n");
+		} else {
+			print("board serial unavailable: kernel not started\n");
+			return 0;
+		}
 	}
 	if (checkpoint == CHECKPOINT_SELFTEST) {
 		kernel_mpidr = this_mpidr;
@@ -4013,12 +4034,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_identity(&w, identity_root, sizeof(identity_root) / sizeof(identity_root[0]), identity_root_data,
 	    hk_root_override, HK_ROOT_OVERRIDE_COUNT);
 	dt_prop_str(&w, "platform-name", "t8015");
-	/*
-	 * What iBoot takes from the factory configuration of a real phone; fixed size fields. The values are
-	 * the device's, not the code's: devices/<device>/identity.conf, compiled in as identity_conf.h
-	 * (mkidentityconf.py, build.sh) -- see that file for what each one is.
-	 */
-	dt_prop_padded(&w, "serial-number", HK_SERIAL, 32);
+	/* The board serial is independent of the MLB identity and the USB transport name. */
+	dt_prop_padded(&w, "serial-number", plat == &platform_polaris ? polaris_board_serial : HK_SERIAL, 32);
 	dt_prop_padded(&w, "mlb-serial-number", HK_MLB, 32);
 	dt_prop_padded(&w, "model-number", HK_MODEL_NUMBER, 32);
 	dt_prop_padded(&w, "region-info", HK_REGION, 32);
@@ -4737,6 +4754,8 @@ fb_command(char *cmd)
 			const char *var = cmd + 7;
 			if (str_eq(var, "product")) {
 				fb_reply("OKAY", "xnuloader");
+			} else if (str_eq(var, "serialno")) {
+				fb_reply("OKAY", polaris_board_serial);
 			} else if (str_eq(var, "usb-control")) {
 				fb_reply("OKAY", "1");
 			} else if (str_eq(var, "reboot-targets")) {

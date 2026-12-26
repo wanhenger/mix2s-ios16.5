@@ -47,6 +47,8 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 
 extern "C" void hakios_polaris_backlight_set(unsigned power) __attribute__((weak_import));
+extern "C" void hakios_native_idle_wake(unsigned reason);
+extern "C" void hakios_native_cpus_display(unsigned asleep);
 
 /* IOConnectCallMethod selectors of the framebuffer user client (Darwin userland 16.5) */
 enum {
@@ -650,6 +652,7 @@ polarisDisplayOff(struct PolarisDisplayPower * d, volatile uint32_t * intf)
 		return false;
 	}
 	if (d->mode == 0 || d->off) {
+		if (d->off) hakios_native_cpus_display(1);
 		return true;
 	}
 	__atomic_store_n(&gDisplayPipelineOff, true, __ATOMIC_SEQ_CST);
@@ -695,6 +698,7 @@ polarisDisplayOff(struct PolarisDisplayPower * d, volatile uint32_t * intf)
 		}
 	}
 	__atomic_store_n(&d->off, true, __ATOMIC_RELEASE);
+	hakios_native_cpus_display(1);
 	IOLog("MiniIOMobileFramebuffer: display_sleep: timing off, %u clock branches gated (mode %d)\n",
 	    d->clock_count, d->mode);
 	return true;
@@ -745,6 +749,12 @@ polarisDisplayOn(struct PolarisDisplayPower * d)
 				}
 			}
 		}
+		/* A cancelled retry must leave the hardware in the state described
+		 * by d->off. Do not access INTF while any clock is unavailable. */
+		for (unsigned i = 0; i < d->clock_count; i++) {
+			(void) polarisDisplayClockWrite(d, d->clocks[i].offset, d->clocks[i].saved & ~1u);
+		}
+		hakios_native_cpus_display(1);
 		return false;
 	}
 	IOSleep(1);
@@ -771,9 +781,19 @@ polarisDisplayOn(struct PolarisDisplayPower * d)
 	}
 	if (moved == 100) {
 		IOLog("MiniIOMobileFramebuffer: display_sleep: timing on but the frame counter did not move\n");
+		/* Off requests may supersede this wake. Roll back before returning;
+		 * polarisDisplayOff treats d->off as already stopped. */
+		active[INTF_TIMING_ENGINE_EN / 4] = d->timing & ~1u;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		IOSleep(2);
+		for (unsigned i = 0; i < d->clock_count; i++) {
+			(void) polarisDisplayClockWrite(d, d->clocks[i].offset, d->clocks[i].saved & ~1u);
+		}
+		hakios_native_cpus_display(1);
 		return false;
 	}
 	__atomic_store_n(&d->off, false, __ATOMIC_RELEASE);
+	hakios_native_cpus_display(0);
 	d->restore_failures = 0;
 	__atomic_store_n(&gDisplayPipelineOff, false, __ATOMIC_RELEASE);
 	IOLog("MiniIOMobileFramebuffer: display_sleep: timing on, %u clock branches restored (%u ms wait), frame counter moves\n",
@@ -3602,7 +3622,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		/* Restore the DPU before the window server resumes presenting. The
 		 * buttons thread still owns the WLED and touch gate (it turns the
 		 * light on after this call and retries a failed resume). */
-		if (in[0] == 1) (void) hakios_polaris_display_power(1);
+		if (in[0] == 1) {
+			hakios_native_idle_wake(2);
+			(void) hakios_polaris_display_power(1);
+		}
 		if (hakios_polaris_backlight_set) hakios_polaris_backlight_set((unsigned)in[0]);
 		return kIOReturnSuccess;
 

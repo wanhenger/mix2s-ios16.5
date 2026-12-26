@@ -236,6 +236,9 @@ static void
 touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
 {
 	struct hakios_touch *t;
+	extern void hakios_native_idle_wake(unsigned reason);
+	if (type == HAKIOS_BUTTON_DOWN && finger == HAKIOS_BUTTON_LOCK)
+		hakios_native_idle_wake(1);
 
 	lck_mtx_lock(&touch_lock);
 	/* The escape gesture has the same display/held-contact policy as HID.

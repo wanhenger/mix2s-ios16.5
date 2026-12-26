@@ -19,6 +19,7 @@ function validateManifest(m){
  assert(m.images[0].bytes<=tools.offset&&tools.offset+tools.bytes<=m.images[1].offset,'Offline tools overlap APFS');
  assert(m.per_device_sensor_registry_required===true&&m.boot.sensor_personalization_required===true&&m.offline_tools_included===true);
  assert(m.boot.bytes>0&&m.boot.bytes<=64*1024**2&&m.boot.mac_marker==='XX:XX:XX:XX:XX:XX');
+ assert(m.boot.sha256==='04d5f45a17832a6a50b970684559d51ad7db8c18dea13c14887e3f32663d11a5','原版启动模板不符');
  assert(m.boot.kernel_sha256==='646f31c16bad9efb87c0a806744c3ce9d2275bc1f0c2d6467a736ee847ef1096');
  assert(m.boot.loader_sha256==='f5c65d29112ce9077db0555baa08ef1a6df1f2e2b28fe85342de61f4fa1081ce');
  const sizes=new Set();for(const d of m.data_images){assert(!sizes.has(d.gib)&&d.partition_bytes===d.gib*C.GIB&&d.data_offset===C.DATA_OFFSET&&d.data_bytes===(d.gib-15)*C.GIB);sizes.add(d.gib);}
@@ -43,6 +44,25 @@ function adbQuery(port,cmd){return new Promise(resolve=>{
  sock.on('error',()=>done(''));sock.on('connect',()=>sock.write(cmd.length.toString(16).padStart(4,'0')+cmd));
  sock.on('data',b=>{bytes=Buffer.concat([bytes,b]);if(bytes.length>=8){const n=parseInt(bytes.subarray(4,8).toString(),16);if(Number.isFinite(n)&&bytes.length>=8+n)done(bytes.subarray(0,4).toString()==='OKAY'?bytes.subarray(8,8+n).toString():'');}});
 });}
+function listedPhones(adbReplies,fastbootText=''){
+ // Different ADB servers can report one phone. Within a single server, keep
+ // duplicate transports distinct from a second server reporting the same phone.
+ const found=new Map();
+ for(const {port,text} of adbReplies){
+  const rows=text.split(/\r?\n/).filter(line=>line.trim());
+  assert(rows.length<=1,'检测到多台手机，请只连接一台');
+  if(!rows.length)continue;
+  const m=rows[0].match(/^(\S+)\s+(\S+)/);
+  assert(m,'无法识别 ADB 设备列表');
+  if(found.get(m[1])?.state!=='recovery')found.set(m[1],{serial:m[1],state:m[2],port});
+ }
+ const devices=[...found.values()];
+ for(const line of fastbootText.split(/\r?\n/)){
+  const m=line.match(/^(\S+)\s+fastboot\b/);
+  if(m)devices.push({serial:m[1],state:'fastboot'});
+ }
+ return devices;
+}
 class Installer {
  constructor(root,options={}){this.root=path.resolve(root);this.sessionRoot=path.resolve(options.sessionRoot||path.join(root,'sessions'));this.manifest=JSON.parse(fs.readFileSync(path.join(root,'manifest.json')));validateManifest(this.manifest);this.adb=path.join(root,'tools/platform-tools/adb.exe');this.fastboot=path.join(root,'tools/platform-tools/fastboot.exe');this.serial=null;this.port=null;this.session=null;this.state=null;this.writesStarted=false;this.prompt=options.prompt;}
  local(e){return contained(this.root,e.file);}
@@ -55,12 +75,9 @@ class Installer {
   const out=(r.stdout||'').toString()+(r.stderr||'').toString();if(r.error||r.status!==0)throw Error(r.error?.message||out||'Fastboot 失败');return out;
  }
  async devices(){
-  const found=new Map();for(const port of [5037,5039,5047]){
-   const text=await adbQuery(port,'host:devices-l');for(const l of text.split(/\r?\n/)){const m=l.match(/^(\S+)\s+(recovery|device|offline|unauthorized)\b/);if(m)found.set(m[1],{serial:m[1],state:m[2],port});}
-  }
+  const replies=await this.adbListings();
   const r=cp.spawnSync(this.fastboot,['devices'],{windowsHide:true,timeout:3000,encoding:'utf8'});
-  if(r.status===0)for(const l of (r.stdout||'').split(/\r?\n/)){const m=l.match(/^(\S+)\s+fastboot\b/);if(m)found.set(m[1],{serial:m[1],state:'fastboot'});}
-  return [...found.values()];
+  return listedPhones(replies,r.status===0?r.stdout||'':'');
  }
  async waitState(state){
   for(let i=0;i<45;i++){
@@ -69,13 +86,11 @@ class Installer {
    await pause(1000);
   }throw Error('等待 '+state+' 超时，请保持 USB 连接后重试只读检查');
  }
+ async adbListings(){
+  return Promise.all([5037,5039,5047].map(async port=>({port,text:await adbQuery(port,'host:devices-l')})));
+ }
  async recoveryDevices(){
-  const found=new Map();
-  for(const port of [5037,5039,5047]){
-   const response=await adbQuery(port,'host:devices-l');
-   for(const line of response.split(/\r?\n/)){const m=line.match(/^(\S+)\s+(recovery|device|offline|unauthorized)\b/);if(m)found.set(m[1],{serial:m[1],state:m[2],port});}
-  }
-  return [...found.values()];
+  return listedPhones(await this.adbListings());
  }
  async adbCall(args,{retry=true,maxBuffer=4*1024**2,timeout=30000}={}){
   let message='Recovery 未连接';
@@ -93,32 +108,49 @@ class Installer {
   const size=s.match(/^stat -c %s (\/[-a-zA-Z0-9_./]+)$/);if(size)s='wc -c < '+size[1];
   return (await this.adbCall(['shell',s],options)).toString().replace(/\r+\n/g,'\n').trim();
  }
+ async readDeviceSerial(){
+  const serial=C.validSerial(await this.shell('getprop ro.serialno')||await this.shell('getprop ro.boot.serialno'));
+  assert(serial===this.serial,'Recovery 手机序列号与 USB 设备不符，已停止');
+  return serial;
+ }
+ async personalizedBoot(mac,calibration){
+  const serial=await this.readDeviceSerial();
+  const spec=this.manifest.boot;
+  return C.personalizeBoot(fs.readFileSync(this.local(spec)),spec,mac,calibration,this.targetSensors,serial,this.serialLoader);
+ }
  async verifyFiles(){
   console.log('正在校验完整镜像，请稍候……');
+  this.serialLoader=fs.readFileSync(path.join(__dirname,'../payloads/loader.efi'));
+  C.verifySerialLoader(this.serialLoader);
   for(const e of [...this.manifest.images,this.manifest.boot,this.manifest.recovery,this.manifest.formatter]){
    const p=this.local(e);assert(fs.statSync(p).size===e.bytes,'文件大小不符：'+e.file);assert(await hashFile(p)===e.sha256,'文件校验失败：'+e.file);
   }
   for(const d of this.manifest.data_images)C.sparseExtents(fs.readFileSync(this.local(d)),d);
-  C.decodeBoot(fs.readFileSync(this.local(this.manifest.boot)));
+  C.bootTemplate(fs.readFileSync(this.local(this.manifest.boot)),this.manifest.boot);
   for(const e of this.manifest.images.filter(e=>e.name!=='offline-tools')){const fd=fs.openSync(this.local(e),'r'),b=Buffer.alloc(C.BS);try{assert(fs.readSync(fd,b,0,b.length,0)===b.length);}finally{fs.closeSync(fd);}assert(b.toString('ascii',32,36)==='NXSB'&&b.readUInt32LE(36)===C.BS&&Number(b.readBigUInt64LE(40))*C.BS===e.bytes,'APFS 镜像结构不符');}
   const tools=fs.readFileSync(this.local(this.manifest.images[3]));assert(tools.subarray(0,8).toString()==='HAKTOOL1');const length=Number(tools.readBigUInt64LE(8));assert(length>0&&length<=256*1024**2&&4096+length<=tools.length&&C.sha(tools.subarray(4096,4096+length))===tools.subarray(16,48).toString('hex'),'离线工具归档损坏');
   console.log('镜像校验通过。');
  }
- async connect(){
+ async connect(expectedSerial){
   let devices=await this.devices();if(!devices.length){this.command(this.adb,['-P','5037','start-server']);devices=await this.devices();}
   assert(devices.length===1,'请只连接一台已解锁的 MIX 2S，并进入 Fastboot');
-  const d=devices[0];assert(/^[A-Za-z0-9_-]{1,64}$/.test(d.serial),'不支持的设备序列号格式');this.serial=d.serial;
+  const d=devices[0];this.serial=C.validSerial(d.serial);
+  if(expectedSerial!==undefined)assert(this.serial===expectedSerial,'连接的不是原安装手机');
   assert(['fastboot','recovery'].includes(d.state),'请将手机进入 Fastboot 或包内 TWRP');
   if(d.state==='recovery'){
    this.port=d.port;assert(await this.shell('getprop ro.product.device')==='polaris','机型不是 MIX 2S / polaris');
+   await this.readDeviceSerial();
    await this.adbCall(['reboot','bootloader'],{retry:false});await this.waitState('fastboot');
   }
   assert(/\bproduct:\s*polaris\b/.test(this.fb(['getvar','product'])),'机型不是 MIX 2S / polaris');
+  const board=this.fb(['getvar','serialno']).match(/^serialno:\s*(\S+)/m);
+  assert(board&&board[1]===this.serial,'Fastboot 手机序列号与 USB 设备不符，已停止');
   assert(/Device unlocked:\s*true/i.test(this.fb(['oem','device-info'])),'Bootloader 未解锁，请先自行完成小米官方解锁');
   assert(/partition-size:boot:\s*0x0*4000000\b/i.test(this.fb(['getvar','partition-size:boot'])),'boot 分区大小不是 64 MiB');
   console.log('机型和解锁状态通过，临时启动安装 Recovery……');
   this.fb(['boot',this.local(this.manifest.recovery)],{timeout:60000});await this.waitState('recovery');
   assert(await this.shell('getprop ro.product.device')==='polaris','Recovery 机型不符');
+  await this.readDeviceSerial();
   assert(/uid=0\(root\)/.test(await this.shell('id')),'需要 Root Recovery');
   await this.shell('if [ ! -c /dev/null ]; then rm /dev/null; mknod /dev/null c 1 3; chmod 666 /dev/null; fi');
   assert(await this.shell('blockdev --getss /dev/block/sda')==='4096','UFS 逻辑扇区不是 4096 字节');
@@ -188,6 +220,7 @@ class Installer {
  }
  async identity(){
   assert(await this.shell('getprop ro.product.device')==='polaris','设备身份变化');
+  assert(await this.readDeviceSerial()===this.state.serial,'设备序列号已变化');
   assert(Number(await this.shell('blockdev --getsize64 /dev/block/sda'))===this.state.diskBytes,'UFS 容量变化');
   if(this.state.gptVerified){
    assert(await this.shell('readlink -f /dev/block/by-name/darwin')===this.state.darwinDevice,'darwin 设备变化');
@@ -320,11 +353,11 @@ class Installer {
    }else assert((await question('确认更新这台手机的系统与 boot，保留数据？输入 UPDATE：')).trim()==='UPDATE','未确认更新，已停止');
   }finally{if(rl)rl.close();}
   // Personalize before any destructive operation. A template is never flashed.
-  const personalized=C.personalizeBoot(fs.readFileSync(this.local(this.manifest.boot)),this.manifest.boot,mac,calibration,this.targetSensors);
+  const personalized=await this.personalizedBoot(mac,calibration);
   this.session=path.join(this.sessionRoot,this.serial+'-'+new Date().toISOString().replaceAll(/[:.]/g,'-'));fs.mkdirSync(this.session,{recursive:true});
   durableFile(path.join(this.session,'gpt-head.before'),info.gpt.head,true);durableFile(path.join(this.session,'gpt-tail.before'),info.gpt.tail,true);
   const prior=await this.readAt('/dev/block/by-name/boot',0,64*1024**2);durableFile(path.join(this.session,'boot-before.img'),prior,true);
-  this.state={serial:this.serial,release:this.manifest.release,manifestSha256:C.sha(fs.readFileSync(path.join(this.root,'manifest.json'))),fresh,wipeApproved:fresh,
+  this.state={serial:this.serial,serialLoaderSha256:C.SERIAL_LOADER_SHA256,release:this.manifest.release,manifestSha256:C.sha(fs.readFileSync(path.join(this.root,'manifest.json'))),fresh,wipeApproved:fresh,
    diskBytes:info.gpt.diskBytes,partitionBytes:fresh?plan.partitionBytes:info.darwin.bytes,images:this.manifest.images,
    darwinDevice:'/dev/block/sda'+((fresh?plan.darwinIndex:info.darwin.index)+1),gptVerified:!fresh,
    erasedDevices:plan.erasedPartitions.flatMap(e=>['/dev/block/by-name/'+e.name,'/dev/block/sda'+(e.index+1)]),
@@ -343,11 +376,12 @@ class Installer {
   await this.verifyFiles();
   this.session=path.resolve(session);const saved=JSON.parse(fs.readFileSync(path.join(this.session,'state.json')));
   assert(saved.release===this.manifest.release&&saved.manifestSha256===C.sha(fs.readFileSync(path.join(this.root,'manifest.json'))),'恢复记录与安装包不符');
+  assert(saved.serialLoaderSha256===C.SERIAL_LOADER_SHA256,'恢复记录使用了其他版本的引导程序，请使用原安装器继续');
   assert(saved.phase!=='complete'&&saved.gptVerified&&(!saved.fresh||saved.wipeApproved),'恢复阶段不支持自动继续；请保留备份');
   assert(JSON.stringify(saved.images)===JSON.stringify(this.manifest.images),'恢复镜像列表不符');
   const backup=fs.readFileSync(path.join(this.session,'boot-before.img'));assert(backup.length===64*1024**2&&C.sha(backup)===saved.previousBootSha256);
   for(const [name,expected] of [['gpt-head.before',saved.originalHeadSha256],['gpt-tail.before',saved.originalTailSha256]])assert(C.sha(fs.readFileSync(path.join(this.session,name)))===expected,'原分区表备份不符');
-  await this.connect();assert(this.serial===saved.serial,'连接的不是原安装手机');
+  await this.connect(C.validSerial(saved.serial));
   this.state=saved;await this.identity();const gpt=await this.readGptOnly();
   this.assertSavedGpt(gpt);
   const darwin=gpt.entries.find(e=>e.name==='darwin');assert(darwin&&darwin.bytes===saved.partitionBytes&&saved.darwinDevice==='/dev/block/sda'+(darwin.index+1));
@@ -355,7 +389,7 @@ class Installer {
   assert(C.sha(boot)===saved.previousBootSha256||(saved.newBootBytes&&C.sha(boot.subarray(0,saved.newBootBytes))===saved.newBootSha256),'boot 已变化，拒绝自动继续');
   const token='RESUME-'+this.serial,rl=this.prompt?null:readline.createInterface({input:process.stdin,output:process.stdout});
   try{const answer=this.prompt?await this.prompt('继续已授权的安装（'+saved.phase+'），输入 '+token+'：'):await rl.question('继续已授权的安装（'+saved.phase+'），输入 '+token+'：');assert(answer.trim()===token,'未确认继续');}finally{if(rl)rl.close();}
-  const mac=await this.factoryMac(gpt),personalized=C.personalizeBoot(fs.readFileSync(this.local(this.manifest.boot)),this.manifest.boot,mac,saved.rtcCalibration,this.targetSensors);
+  const mac=await this.factoryMac(gpt),personalized=await this.personalizedBoot(mac,saved.rtcCalibration);
   assert(personalized.sha256===saved.newBootSha256,'恢复 boot 个性化结果不一致');
   const formatted=saved.formattedDataBytes;
   if(formatted)existingData(await this.readAt('/dev/block/by-name/darwin',C.DATA_OFFSET,C.BS),saved.partitionBytes);
@@ -378,5 +412,5 @@ async function main(){
   if(installer.writesStarted)console.error('写入已开始：请保持 Recovery/Fastboot，保留 sessions 目录；不要手动格式化或盲目重分区。');process.exitCode=1;
  }
 }
-module.exports={Installer,validateManifest,existingData,assertWriteRange,contained,hashFile};
+module.exports={Installer,listedPhones,validateManifest,existingData,assertWriteRange,contained,hashFile};
 if(require.main===module)main().catch(e=>{console.error(e.stack);process.exitCode=1;});

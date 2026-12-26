@@ -27,7 +27,15 @@ does not include that tree, the modem firmware, or device calibration data.
 The Polaris source updates through trc02 include a scheduler patch for
 xnu-8796.121.2 and a user-space integration patch for the HakiOS revision
 above. The sharing and wallpaper scripts use service definitions from a
-separately supplied system. The prebuilt components remain at set24d.
+separately supplied system. The prebuilt loader adds Polaris board serial
+support to set24d. The other prebuilt components remain at set24d.
+The serial reader follows Qualcomm BootLib BoardSerialNum and the
+EFI_MEM_CARDINFO_PROTOCOL layout in QcomModulePkg/Include/Protocol/EFICardInfo.h.
+
+The tmr01 service staging code reads the user's separately supplied system
+files at build time. The slp13 source overlays add native XNU CPU hotplug,
+PSCI state verification and Polaris retained-core idle support; no merged
+kernel, personalized boot image or device backup is distributed here.
 
 The package manifest identifies external files by name, size and digest.
 Those entries do not convey any rights to Apple system images, vendor

@@ -1,0 +1,6 @@
+--- a/userland/build.sh
++++ b/userland/build.sh
+@@ -572,2 +572,3 @@
+ 		python3 stage-sharing-services.py "$DARWIN" root
++		python3 stage-timer-services.py "$DARWIN" root
+ 		python3 stage-wallpaper-services.py "$DARWIN" root

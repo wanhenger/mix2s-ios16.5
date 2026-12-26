@@ -10,6 +10,7 @@
 #include "hakios.ssc-wire.h"
 #include "hakios.slpi_glink.h"
 #include "hakios.slpi-samples.h"
+extern bool hakios_polaris_display_suspended(void);
 
 #define POLARIS_SLPI_BASE 0x96b00000u
 #define POLARIS_SLPI_SIZE 0x01400000u
@@ -392,11 +393,14 @@ static void slpi_thread(void *unused, wait_result_t result)
     /* Remain live until shutdown. The transport and real vectors were verified
      * in g06; a timer must not silently freeze a foreground sensor client. */
     int previous = -1;
-    for (unsigned n = 0; !slpi_stopping; n++) {
+    uint64_t service_check = 0;
+    unsigned previous_interval = 0;
+    for (; !slpi_stopping;) {
         slpi_glink_poll_once(link);
         slpi_rpc_tick();
         slpi_ssc_stream_tick();
-        if (n % 1000 == 0) {
+        if (now_us() >= service_check) {
+            service_check = now_us() + 5000000;
             struct slpi_qrtr_server servers[32];
             int count = slpi_glink_qrtr_servers(link, servers, 32);
             slpi_services = MAX(0, count);
@@ -413,7 +417,16 @@ static void slpi_thread(void *unused, wait_result_t result)
             if (!audio_alive(&slpi_remote)) { remote_crash_reason(&slpi_remote); goto out; }
         }
         uint64_t poll_deadline;
-        clock_interval_to_deadline(slpi_samples.valid == 7 ? 5 : 1, NSEC_PER_MSEC, &poll_deadline);
+        /* Keep sensor streams live for background clients, but drain queued
+         * reports in batches while the display is confirmed stopped. Startup
+         * and recovery retain the 1 ms cadence. Health checks use wall time. */
+        unsigned interval = slpi_samples.valid == 7 ?
+            (hakios_polaris_display_suspended() ? 40 : 5) : 1;
+        if (interval != previous_interval) {
+            say("slpi: display idle polling=%u ms (sensor streams retained)\n", interval);
+            previous_interval = interval;
+        }
+        clock_interval_to_deadline(interval, NSEC_PER_MSEC, &poll_deadline);
         if (assert_wait_deadline((event_t)&slpi_stopping, THREAD_UNINT, poll_deadline) == THREAD_WAITING)
             thread_block(THREAD_CONTINUE_NULL);
     }

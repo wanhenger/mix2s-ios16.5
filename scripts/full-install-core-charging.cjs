@@ -1,6 +1,8 @@
 'use strict';
 const assert=require('node:assert/strict'),crypto=require('node:crypto'),zlib=require('node:zlib');
 const BS=4096,GIB=1024**3,DATA_OFFSET=15*GIB;
+// Pin the replacement independently of the original set24d template manifest.
+const SERIAL_LOADER_SHA256='00c1b576e7aba2498b38a6f06d853119f0752ced438cf296bca62eb0364082b5';
 const APFS=Buffer.from('ef57347c0000aa11aa1100306543ecac','hex');
 const ZERO_GUID=Buffer.alloc(16);
 const table=new Uint32Array(256);
@@ -136,13 +138,29 @@ function decodeBoot(boot){
  const dtb=kernel.subarray(end+8);assert(dtb.length>=40&&dtb.readUInt32BE(0)===0xd00dfeed,'Missing device tree');
  return {page,blob,dtb,ramdisk,header:Buffer.from(boot.subarray(0,page))};
 }
-function personalizeBoot(template,spec,mac,calibration,sensors){
- mac=validMac(mac);assert(sha(template)===spec.sha256,'Boot template SHA256 mismatch');
+function validSerial(value){
+ assert(typeof value==='string'&&/^[A-Za-z0-9][A-Za-z0-9_-]{0,30}$/.test(value)&&
+  !/^(?:0+|unknown|null|xnuloader)$/i.test(value),'无法取得有效的手机序列号');
+ return value;
+}
+function verifySerialLoader(loader){
+ assert(Buffer.isBuffer(loader)&&sha(loader)===SERIAL_LOADER_SHA256,'支持本机序列号的 loader.efi 校验失败');
+}
+function bootTemplate(template,spec){
+ assert(sha(template)===spec.sha256,'Boot template SHA256 mismatch');
  const b=decodeBoot(template);let selected,selectedStart;
  for(let start=b.blob.indexOf('XNUP');start>=0;start=b.blob.indexOf('XNUP',start+4)){
   try{const r=payloadRecords(b.blob,start);if(r.has('kernel')&&r.has('ramdisk')&&r.has('loader.efi')&&sha(r.get('kernel').data)===spec.kernel_sha256&&sha(r.get('loader.efi').data)===spec.loader_sha256&&sha(r.get('ramdisk').data)===spec.ramdisk_sha256){assert(!selected,'Ambiguous payload');selected=r;selectedStart=start;}}catch(e){if(e.message==='Ambiguous payload')throw e;}
  }
  assert(selected,'Matching XNUP payload not found');
+ assert(!selected.has('device.serial'),'Boot template already contains a device serial');
+ return {b,selected,selectedStart};
+}
+function personalizeBoot(template,spec,mac,calibration,sensors,serial,loader){
+ const deviceSerial=Buffer.from(validSerial(serial)+'\0','ascii');
+ verifySerialLoader(loader);
+ mac=validMac(mac);
+ const {b,selected,selectedStart}=bootTemplate(template,spec);
  const ram=selected.get('ramdisk'),at=ram.offset+spec.mac_offset_in_ramdisk,marker=Buffer.from(spec.mac_marker);
  assert(marker.length===17&&spec.mac_offset_in_ramdisk%BS===0&&spec.mac_offset_in_ramdisk+BS<=ram.size);
  assert(b.blob.subarray(at,at+17).equals(marker)&&b.blob.subarray(at+17,at+BS).equals(Buffer.alloc(BS-17)),'MAC extent not a plain isolated file block');
@@ -158,12 +176,15 @@ function personalizeBoot(template,spec,mac,calibration,sensors){
  assert(restored.equals(b.blob),'Unexpected MAC/RTC edit');
  assert(spec.sensor_personalization_required===true,'Sensor profile required');
  const sensor=sensorArchive(selected.get('slpi.files').data,sensors);
- const rows=[...selected].filter(([name])=>!['slpi.align','slpi.pad','slpi.dma'].includes(name)).map(([name,r])=>[name,name==='slpi.files'?sensor:blob.subarray(r.offset,r.offset+r.size)]);
+ const replacements=new Map([['slpi.files',sensor],['loader.efi',loader]]);
+ const rows=[...selected].filter(([name])=>!['slpi.align','slpi.pad','slpi.dma'].includes(name))
+  .map(([name,r])=>[name,replacements.get(name)??blob.subarray(r.offset,r.offset+r.size)]);
+ rows.push(['device.serial',deviceSerial]);
  const payload=encodePayload(rows);const oldEnd=selectedStart+8+b.blob.readUInt32LE(selectedStart+4);
  assert(b.blob.subarray(oldEnd).equals(Buffer.alloc(b.blob.length-oldEnd)),'Unexpected executable after payload');
  blob=Buffer.concat([blob.subarray(0,selectedStart),payload,Buffer.alloc((-(selectedStart+payload.length))&15)]);
  const after=payloadRecords(blob,selectedStart);
- for(const [name,r] of selected)if(!['ramdisk','rtc.cal','slpi.files','slpi.align','slpi.pad','slpi.dma'].includes(name))assert(after.get(name).data.equals(r.data),'Unintended payload change: '+name);
+ for(const [name,data] of rows)assert(after.get(name).data.equals(data),'Unintended payload change: '+name);
  assert((after.get('slpi.dma').offset-selectedStart)%16384===0,'SLPI DMA alignment');
  const kernel=Buffer.concat([zlib.gzipSync(blob,{level:6}),b.dtb]);
  const header=Buffer.from(b.header);header.writeUInt32LE(kernel.length,8);bootId(kernel,b.ramdisk).copy(header,576);
@@ -171,7 +192,7 @@ function personalizeBoot(template,spec,mac,calibration,sensors){
  const result=Buffer.concat([header,kernel,pad(kernel.length),b.ramdisk,pad(b.ramdisk.length)]);
  assert(result.length<64*1024**2,'Personalized boot exceeds boot partition');
  const check=decodeBoot(result);assert(check.blob.equals(blob)&&check.dtb.equals(b.dtb)&&check.ramdisk.equals(b.ramdisk));
- return {image:result,sha256:sha(result),macOffsetInBlob:at,rtcOffsetInBlob:rtc.offset,calibration};
+ return {image:result,sha256:sha(result),macOffsetInBlob:after.get('ramdisk').offset+spec.mac_offset_in_ramdisk,rtcOffsetInBlob:after.get('rtc.cal').offset,calibration};
 }
 function sparseExtents(b,spec){
  assert(b.length===spec.bytes&&sha(b)===spec.sha256,'Data template checksum mismatch');
@@ -223,4 +244,4 @@ function encodePayload(input){
  rows.push(['slpi.pad',Buffer.alloc((-(offset+48))&16383)],['slpi.dma',Buffer.alloc(65536)]);
  const pieces=[];for(const [name,data] of rows){const h=Buffer.alloc(24);assert(name.length<16);h.write(name);h.writeUInt32LE(data.length,16);pieces.push(h,data,Buffer.alloc((-data.length)&15));}pieces.push(Buffer.alloc(24));const body=Buffer.concat(pieces),h=Buffer.alloc(8);h.write('XNUP');h.writeUInt32LE(body.length,4);const result=Buffer.concat([h,body]);assert(result.length<0x3f00000,'Payload exceeds loader limit');return result;
 }
-Object.assign(module.exports,{sensorEntries,sensorArchive,encodePayload,payloadRecords});
+Object.assign(module.exports,{sensorEntries,sensorArchive,encodePayload,payloadRecords,validSerial,verifySerialLoader,bootTemplate,SERIAL_LOADER_SHA256});

@@ -31,6 +31,7 @@ static uint8_t wled = 0x85, data;
 static uint64_t now;
 static bool locked, touch, pipeline = true, fail[2], readFail, badAck;
 static bool blankDuringWake, wakeAfterWrite;
+static void hakios_native_idle_wake(unsigned reason) { assert(reason == 2); }
 static void button_log(const char *fmt, ...) { (void)fmt; }
 static bool find_channel(uint32_t id, uint16_t *channel) {
     assert(id == 0x3d8); *channel = 9; return true;
